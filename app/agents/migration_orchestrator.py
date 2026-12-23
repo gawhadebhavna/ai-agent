@@ -84,6 +84,8 @@ class MigrationOrchestratorService:
         # Source credentials typed before the vault exists; held in memory only, never persisted.
         self._pending_secrets: dict[str, dict[str, str]] = {}
         self._pending_lock = threading.Lock()
+        # Azure client secrets already copied to the vault; kept in memory only (needed to reach the vault).
+        self._azure_secret_cache: dict[str, str] = {}
 
         self._prompt_template = _PROMPT_PATH.read_text(encoding="utf-8")
 
@@ -296,6 +298,8 @@ class MigrationOrchestratorService:
             vault_config["azure_authenticated"] = False
             self._session_repo.patch_phase_data(session_id, {"vault_config": vault_config})
             notes.append("Azure credentials received: " + ", ".join(sorted(captured.azure)))
+            if snap.vault_ready and self.secure_azure_credentials(session_id):
+                notes.append("Azure service principal saved to Key Vault")
 
         secrets = {f"source-{k}": v for k, v in captured.source.items()}
         if captured.databricks_pat:
@@ -971,6 +975,55 @@ class MigrationOrchestratorService:
     # Helpers
     # ------------------------------------------------------------------
 
+    def _session_azure_creds(self, session_id: str) -> dict:
+        """Chat-supplied Azure credentials, with the client secret restored from memory once it has been moved to the vault."""
+        session = self._session_repo.get_session(session_id) or {}
+        creds = dict(session.get("phase_data", {}).get("vault_config", {}).get("azure_credentials", {}) or {})
+        if creds and not creds.get("client_secret"):
+            cached = self._azure_secret_cache.get(session_id)
+            if cached:
+                creds["client_secret"] = cached
+        return creds
+
+    def _resolve_missing_secret(self, creds: dict) -> str:
+        """Never mix chat-supplied IDs with a different service principal's secret from .env."""
+        if (
+            self._settings.azure_client_secret
+            and self._settings.azure_client_id == creds.get("client_id")
+        ):
+            return self._settings.azure_client_secret
+        raise ValueError(
+            "The Azure client secret is no longer held by the server (it was moved to Key Vault and the server "
+            "restarted). Ask the user to re-send `client_secret: <value>`."
+        )
+
+    def secure_azure_credentials(self, session_id: str) -> bool:
+        """Copy the chat-supplied Azure service principal into the vault and drop the secret from the session store.
+
+        The secret stays in server memory only, since the service principal is needed to read the vault.
+        """
+        creds = self._session_azure_creds(session_id)
+        required = ("tenant_id", "client_id", "client_secret", "subscription_id")
+        if not all(creds.get(k) for k in required) or not self.snapshot(session_id).vault_ready:
+            return False
+        stored, failed = self._store_secrets(
+            session_id, {f"azure-{k.replace('_', '-')}": creds[k] for k in required}
+        )
+        if failed:
+            logger.warning(
+                "Azure credentials kept in session; could not store in vault: %s", ", ".join(failed),
+                extra={"phase": "-", "session_id": session_id},
+            )
+            return False
+        self._azure_secret_cache[session_id] = creds["client_secret"]
+        session = self._session_repo.get_session(session_id) or {"phase_data": {}}
+        vault_config = dict(session["phase_data"].get("vault_config", {}) or {})
+        persisted = {k: v for k, v in (vault_config.get("azure_credentials", {}) or {}).items() if k != "client_secret"}
+        vault_config["azure_credentials"] = persisted
+        vault_config["azure_credentials_in_vault"] = True
+        self._session_repo.patch_phase_data(session_id, {"vault_config": vault_config})
+        return True
+
     def _get_azure_credential(self, session_id: str | None = None):
         """Build Azure credential.
         Priority: session phase_data[azure_credentials] → settings → DefaultAzureCredential.
@@ -979,8 +1032,9 @@ class MigrationOrchestratorService:
 
         # 1. Session-stored credentials (collected from user via chat)
         if session_id:
-            session = self._session_repo.get_session(session_id) or {}
-            creds = session.get("phase_data", {}).get("vault_config", {}).get("azure_credentials", {})
+            creds = self._session_azure_creds(session_id)
+            if creds.get("client_id") and not creds.get("client_secret"):
+                creds = {**creds, "client_secret": self._resolve_missing_secret(creds)}
             if all(creds.get(k) for k in ("tenant_id", "client_id", "client_secret")):
                 return ClientSecretCredential(
                     tenant_id=creds["tenant_id"],
@@ -1056,14 +1110,9 @@ class MigrationOrchestratorService:
 
     def _build_secrets_backend(self, cloud_provider: str, session_id: str | None = None):
         """Build a SecretsBackend using session credentials first, then settings."""
-        azure_creds: dict = {}
-        if session_id:
-            session = self._session_repo.get_session(session_id) or {}
-            azure_creds = (
-                session.get("phase_data", {})
-                .get("vault_config", {})
-                .get("azure_credentials", {})
-            )
+        azure_creds = self._session_azure_creds(session_id) if session_id else {}
+        if azure_creds.get("client_id") and not azure_creds.get("client_secret"):
+            azure_creds = {**azure_creds, "client_secret": self._resolve_missing_secret(azure_creds)}
         return build_secrets_backend(
             cloud_provider,
             subscription_id=azure_creds.get("subscription_id") or self._settings.azure_subscription_id,

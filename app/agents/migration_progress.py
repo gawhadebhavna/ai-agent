@@ -189,7 +189,10 @@ def build_snapshot(
         azure_creds_from_settings=bool(
             settings.has_azure_service_principal and settings.azure_subscription_id
         ) and not azure_creds,
-        azure_creds_collected=[k for k in _AZURE_CRED_KEYS if azure_creds.get(k)],
+        azure_creds_collected=[
+            k for k in _AZURE_CRED_KEYS
+            if azure_creds.get(k) or (k == "client_secret" and vault_config.get("azure_credentials_in_vault"))
+        ],
         azure_authenticated=bool(vault_config.get("azure_authenticated")),
         vault_name=vault_config.get("vault_name") if vault_config.get("vault_uri") else None,
         vault_uri=vault_config.get("vault_uri"),
