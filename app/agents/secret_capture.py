@@ -12,8 +12,10 @@ to the model, logged, or persisted in chat history.
 import re
 from dataclasses import dataclass, field
 
+# Accepts "key: v", "key=v", and "key - v" (spaced dash), with optional two-word keys such as "tenant id".
 _KV_RE = re.compile(
-    r"(?P<key>\b[A-Za-z][\w\-]{1,40})\s*[:=]\s*(?P<val>\"[^\"]*\"|'[^']*'|`[^`]*`|[^\s,;|]+)"
+    r"(?P<key>\b[A-Za-z][\w\-]{1,40}(?: [A-Za-z]{1,20})?)(?:\s*[:=]\s*|[ \t]+[-\u2013\u2014][ \t]+)"
+    r"(?P<val>\"[^\"]*\"|'[^']*'|`[^`]*`|[^\s,;|]+)"
 )
 _PAT_RE = re.compile(r"\bdapi[a-zA-Z0-9\-]{20,}\b")
 _GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -25,6 +27,7 @@ _AZURE_ALIASES = {
     "subscription_id": "subscription_id", "sub_id": "subscription_id", "subid": "subscription_id",
     "client_secret": "client_secret", "clientsecret": "client_secret", "secret_value": "client_secret",
     "app_id": "client_id", "appid": "client_id", "application_id": "client_id",
+    "subs_id": "subscription_id", "subs": "subscription_id",
 }
 _AZURE_ONLY_KEYS = {"tenant_id", "subscription_id", "client_secret"}
 
@@ -60,7 +63,7 @@ def capture_credentials(message: str, source_keys: list[str], source_secret_keys
     """Extract credentials from a user message and return a redacted copy of it."""
     pairs: list[tuple[re.Match, str, str]] = []
     for m in _KV_RE.finditer(message):
-        raw_key = m.group("key").lower().replace("-", "_")
+        raw_key = re.sub(r"[\s\-]+", "_", m.group("key").lower())
         pairs.append((m, raw_key, _clean(m.group("val"))))
 
     azure_context = any(_AZURE_ALIASES.get(k) in _AZURE_ONLY_KEYS for _, k, _ in pairs)

@@ -199,7 +199,13 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
             sub_id = svc._get_azure_subscription_id(sid)
             sub = SubscriptionClient(credential).subscriptions.get(sub_id)
             patch_vault_config(sid, {"azure_authenticated": True})
-            return f"Verified: authenticated to subscription '{sub.display_name}' ({sub_id[:8]}…)."
+            creds = (session(sid).get("phase_data", {}).get("vault_config", {}) or {}).get("azure_credentials", {}) or {}
+            origin = "credentials supplied in this chat" if creds.get("client_id") else "server-configured (.env) credentials"
+            client_id = creds.get("client_id") or svc._settings.azure_client_id or "unknown"
+            return (
+                f"Verified using {origin}: service principal client ID {client_id}, "
+                f"subscription '{sub.display_name}' ({sub_id})."
+            )
         except Exception as exc:
             text = str(exc)
             if "AADSTS7000215" in text:
@@ -257,6 +263,8 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
             "azure_authenticated": True,
         })
         stored, failed = svc.flush_pending_secrets(sid)
+        if svc.secure_azure_credentials(sid):
+            stored = [*stored, "Azure service principal (azure-*)"]
         extra = f" Stored previously provided secrets: {', '.join(stored)}." if stored else ""
         if failed:
             extra += f" Failed to store: {', '.join(failed)}."
@@ -321,6 +329,8 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
             "azure_authenticated": True,
         })
         stored, failed = svc.flush_pending_secrets(sid)
+        if svc.secure_azure_credentials(sid):
+            stored = [*stored, "Azure service principal (azure-*)"]
         notes = [f"{secret_count} existing secret(s) visible"]
         if found_rg:
             notes.append(f"located in resource group {found_rg}, region {found_region}")
