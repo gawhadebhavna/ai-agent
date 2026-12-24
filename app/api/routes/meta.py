@@ -48,9 +48,9 @@ _CLOUD_PROVIDERS: list[CloudProviderMeta] = [
 
 _PHASES: list[PhaseInfo] = [
     PhaseInfo(id=MigrationPhase.INIT, display_name="Getting Started", description="Welcome and source system selection.", order=1),
-    PhaseInfo(id=MigrationPhase.SOURCE_CONFIGURED, display_name="Source Configured", description="Source system and credentials collected.", order=2),
+    PhaseInfo(id=MigrationPhase.SOURCE_CONFIGURED, display_name="Source Configured", description="Source system selected.", order=2),
     PhaseInfo(id=MigrationPhase.CLOUD_SELECTED, display_name="Cloud Selected", description="Target cloud provider and region chosen.", order=3),
-    PhaseInfo(id=MigrationPhase.AZURE_AUTHENTICATED, display_name="Cloud Credentials", description="Cloud service principal credentials collected.", order=4),
+    PhaseInfo(id=MigrationPhase.AZURE_AUTHENTICATED, display_name="Cloud Credentials", description="Azure service principal credentials verified.", order=4),
     PhaseInfo(id=MigrationPhase.VAULT_SETUP, display_name="Secrets Manager Ready", description="Cloud-native secrets manager configured; credentials stored.", order=5),
     PhaseInfo(id=MigrationPhase.STORAGE_PROVISIONED, display_name="Storage Provisioned", description="Blob containers created for landing, metadata, bronze, silver.", order=6),
     PhaseInfo(id=MigrationPhase.METADATA_EXTRACTED, display_name="Metadata Extracted", description="Source table metadata written to storage.", order=7),

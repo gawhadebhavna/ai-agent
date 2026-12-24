@@ -3,6 +3,8 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -24,6 +26,15 @@ async def app_error_handler(_: Request, exc: AppError) -> JSONResponse:
         status_code=exc.status_code,
         content={"error": {"code": exc.code, "message": exc.message}},
     )
+
+
+async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    if isinstance(exc.body, dict) and request.url.path.endswith("/message"):
+        if "sap_odata" in exc.body:
+            return JSONResponse(status_code=422, content={"detail": "Check the SAP OData connection fields and submit the form again."})
+        if "azure_client_secret" in exc.body:
+            return JSONResponse(status_code=422, content={"detail": "Enter the Azure client secret value and submit the form again."})
+    return await request_validation_exception_handler(request, exc)
 
 
 def create_app() -> FastAPI:
@@ -89,6 +100,7 @@ def create_app() -> FastAPI:
     )
 
     application.add_exception_handler(AppError, app_error_handler)
+    application.add_exception_handler(RequestValidationError, validation_error_handler)
 
     application.add_middleware(
         CORSMiddleware,

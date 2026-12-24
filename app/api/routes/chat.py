@@ -8,7 +8,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
 from app.agents.migration_orchestrator import MigrationOrchestratorService, public_phase_data
-from app.dependencies import get_migration_orchestrator, get_session_repository
+from app.agents.migration_progress import build_snapshot, completed_phases_for, derive_phase, suggestions_for
+from app.agents.source_registry import SourceSystemRegistry
+from app.config import Settings, get_settings
+from app.dependencies import get_migration_orchestrator, get_session_repository, get_source_registry
 from app.persistence.session_repository import SessionRepository
 from app.schemas.chat import (
     ChatRequest,
@@ -43,6 +46,16 @@ def list_sessions(
     return {"sessions": session_repo.list_sessions(limit=max(1, min(limit, 200)))}
 
 
+@router.delete("/sessions/{session_id}", status_code=204)
+def delete_session(
+    session_id: str,
+    orchestrator: MigrationOrchestratorService = Depends(get_migration_orchestrator),
+) -> None:
+    """Delete a chat and its approvals and conversation state."""
+    if not orchestrator.delete_session(session_id):
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+
 # ---------------------------------------------------------------------------
 # Main chat endpoint
 # ---------------------------------------------------------------------------
@@ -65,6 +78,8 @@ def send_message(
         message=body.message,
         approval_id=body.approval_id,
         approve=body.approve,
+        sap_odata=body.sap_odata,
+        azure_client_secret=body.azure_client_secret,
     )
 
 
@@ -98,6 +113,8 @@ def get_history(
 def get_status(
     session_id: str,
     session_repo: SessionRepository = Depends(get_session_repository),
+    registry: SourceSystemRegistry = Depends(get_source_registry),
+    settings: Settings = Depends(get_settings),
 ) -> SessionStatusResponse:
     """Return current phase, completed phases, and pending approvals."""
     session = session_repo.get_session(session_id)
@@ -117,13 +134,16 @@ def get_status(
         for r in pending_rows
     ]
 
-    phase = session.get("migration_phase", MigrationPhase.INIT)
+    snapshot = build_snapshot(session, settings, registry)
+    phase = derive_phase(snapshot)
+    source_names = [source.display_name for source in registry.list_sources()]
     return SessionStatusResponse(
         session_id=session_id,
-        migration_phase=MigrationPhase(phase) if phase in MigrationPhase.__members__ else MigrationPhase.INIT,
-        completed_phases=session.get("completed_phases", []),
+        migration_phase=phase,
+        completed_phases=completed_phases_for({**session, "migration_phase": phase}),
         pending_approvals=pending,
-        phase_data=public_phase_data(session.get("phase_data", {})),
+        phase_data=public_phase_data(session, settings),
+        suggestions=suggestions_for(snapshot, source_names, bool(pending)),
     )
 
 
@@ -144,7 +164,7 @@ async def event_stream(
     """
 
     async def generate() -> AsyncGenerator[str, None]:
-        last_phase = None
+        last_progress = None
         last_approval_count = -1
 
         for _ in range(120):  # Max 120 iterations × 2s = 4 min window
@@ -157,10 +177,10 @@ async def event_stream(
             phase = session.get("migration_phase", MigrationPhase.INIT)
             pending = session_repo.list_pending_approvals(session_id)
 
-            if phase != last_phase:
-                last_phase = phase
-                payload = json.dumps({"migration_phase": phase, "completed_phases": session.get("completed_phases", [])})
-                yield f"event: phase_change\ndata: {payload}\n\n"
+            progress = json.dumps({"migration_phase": phase, "completed_phases": completed_phases_for(session)})
+            if progress != last_progress:
+                last_progress = progress
+                yield f"event: phase_change\ndata: {progress}\n\n"
 
             if len(pending) != last_approval_count:
                 last_approval_count = len(pending)

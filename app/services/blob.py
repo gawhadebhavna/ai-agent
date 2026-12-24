@@ -2,12 +2,37 @@ from __future__ import annotations
 
 import io
 import json
+from collections.abc import Callable
 from typing import Any
 
 import pandas as pd
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
+from azure.storage.blob import BlobClient, ContentSettings
 
 from app.config import Settings
 from app.services.azure import AzureBlobClientFactory
+
+
+def update_blob_bytes(blob: BlobClient, merge: Callable[[bytes | None], bytes], content_type: str) -> None:
+    """Read, merge and publish a block blob without overwriting a concurrent update."""
+    for attempt in range(3):
+        try:
+            download = blob.download_blob()
+            existing = download.readall()
+            etag = download.properties.etag
+        except ResourceNotFoundError:
+            existing, etag = None, None
+        data = merge(existing)
+        if data == existing:
+            return
+        condition = {"etag": etag, "match_condition": MatchConditions.IfNotModified} if etag else {}
+        try:
+            blob.upload_blob(data, overwrite=etag is not None, content_settings=ContentSettings(content_type=content_type), **condition)
+            return
+        except (ResourceExistsError, ResourceModifiedError):
+            if attempt == 2:
+                raise
 
 
 class AzureBlobService:

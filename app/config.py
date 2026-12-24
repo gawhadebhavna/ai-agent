@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     sap_ngrok_base_url: str | None = None
     sap_api_username: str | None = None
     sap_api_password: str | None = None
+    sap_odata_allowed_origins: str = ""
 
     # Azure OpenAI settings
     azure_openai_endpoint: str | None = None
@@ -53,6 +54,7 @@ class Settings(BaseSettings):
     azure_client_id: str | None = None
     azure_client_secret: str | None = None
     azure_subscription_id: str | None = None
+    azure_target_credential_key: SecretStr | None = None
 
     # Azure resources
     azure_resource_group: str | None = None

@@ -4,7 +4,10 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any
 
+from azure.core.exceptions import ResourceNotFoundError
+
 from app.core.logging import get_logger, log_step
+from app.services.azure import resource_management_client
 
 logger = get_logger("migration.secrets")
 
@@ -93,21 +96,25 @@ class AzureKeyVaultBackend(SecretsBackend):
 
     # --- Interface ---------------------------------------------------------
 
-    def list_vaults(self) -> list[dict[str, Any]]:
+    def list_vaults(self, resource_group: str | None = None) -> list[dict[str, Any]]:
         logger.info("[SECRETS] list_vaults → Azure Key Vault", extra={"phase": "VAULT_SETUP", "session_id": "-"})
-        mcp_result = self._try_mcp("list_keyvaults", {})
-        if mcp_result is not None:
-            vaults = mcp_result.get("vaults") or mcp_result.get("result") or []
-            return vaults if isinstance(vaults, list) else []
+        if resource_group is None:
+            mcp_result = self._try_mcp("list_keyvaults", {})
+            if mcp_result is not None:
+                vaults = mcp_result.get("vaults") or mcp_result.get("result") or []
+                return vaults if isinstance(vaults, list) else []
 
-        # SDK fallback
         from azure.mgmt.keyvault import KeyVaultManagementClient
-        credential = self._get_credential()
-        client = KeyVaultManagementClient(credential, self._subscription_id or "")
-        return [
-            {"name": v.name, "location": v.location, "resource_group": v.id.split("/")[4]}
-            for v in client.vaults.list()
-        ]
+
+        with KeyVaultManagementClient(self._get_credential(), self._subscription_id or "") as client:
+            vaults = (
+                client.vaults.list_by_resource_group(resource_group)
+                if resource_group else client.vaults.list_by_subscription()
+            )
+            return [
+                {"name": v.name, "location": v.location, "resource_group": v.id.split("/")[4]}
+                for v in vaults
+            ]
 
     def create_vault(self, name: str, region: str, resource_group: str = "migration-rg", **kwargs: Any) -> dict[str, Any]:
         logger.info("[SECRETS] create_vault %s → Azure Key Vault", name, extra={"phase": "VAULT_SETUP", "session_id": "-"})
@@ -137,20 +144,11 @@ class AzureKeyVaultBackend(SecretsBackend):
 
         # Ensure resource group exists before creating the vault
         try:
-            from azure.mgmt.resource import ResourceManagementClient
-            rg_client = ResourceManagementClient(credential, self._subscription_id or "")
-            try:
-                rg_client.resource_groups.get(resource_group)
-            except Exception:
-                logger.info(
-                    "[SECRETS] Resource group '%s' not found — creating in %s",
-                    resource_group, region, extra={"phase": "VAULT_SETUP", "session_id": "-"},
-                )
-                rg_client.resource_groups.create_or_update(resource_group, {"location": region})
-                logger.info(
-                    "[SECRETS] Resource group '%s' created",
-                    resource_group, extra={"phase": "VAULT_SETUP", "session_id": "-"},
-                )
+            with resource_management_client(credential, self._subscription_id or "") as rg_client:
+                try:
+                    rg_client.resource_groups.get(resource_group)
+                except ResourceNotFoundError:
+                    rg_client.resource_groups.create_or_update(resource_group, {"location": region})
         except Exception as rg_exc:
             logger.warning(
                 "[SECRETS] Could not ensure resource group '%s': %s — proceeding anyway",

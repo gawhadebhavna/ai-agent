@@ -15,6 +15,10 @@ from app.config import Settings
 from app.schemas.chat import MigrationPhase
 
 DEFAULT_RESOURCE_GROUP = "migration-rg"
+STORAGE_CONTAINERS = ("landing", "metadata", "bronze", "silver")
+STORAGE_CHOICE_PROMPT = "Choose **Create storage** or **Use existing storage** for this migration."
+SAP_METADATA_ACTION = "Generate SAP metadata CSV"
+SAP_ODATA_CHANGE_ACTION = "Change SAP service"
 
 # ---------------------------------------------------------------------------
 # Region catalog
@@ -86,7 +90,16 @@ def normalize_region(provider: str, region: str) -> str | None:
 # Snapshot of everything the assistant needs to know
 # ---------------------------------------------------------------------------
 
-_AZURE_CRED_KEYS = ("tenant_id", "client_id", "client_secret", "subscription_id")
+AZURE_CREDENTIAL_FIELDS = ("tenant_id", "client_id", "client_secret", "subscription_id")
+
+
+def saved_azure_fields(vault_config: dict[str, Any]) -> list[str]:
+    creds = vault_config.get("azure_credentials") or {}
+    return [
+        key for key in AZURE_CREDENTIAL_FIELDS
+        if creds.get(key) or (key == "client_secret" and vault_config.get("azure_client_secret_encrypted")
+                              and not vault_config.get("azure_reconnect_required"))
+    ]
 
 
 @dataclass
@@ -98,7 +111,6 @@ class MigrationSnapshot:
     cloud_region: str | None
     resource_group: str
     resource_group_set: bool
-    azure_creds_from_settings: bool
     azure_creds_collected: list[str]
     azure_authenticated: bool
     vault_name: str | None
@@ -108,6 +120,8 @@ class MigrationSnapshot:
     source_creds_from_settings: bool
     storage: dict[str, Any]
     pipeline_tables: list[dict[str, Any]]
+    sap_metadata_csv: dict[str, Any]
+    sap_odata_connected: bool
     databricks: dict[str, Any]
     databricks_pat_available: bool
     metadata_loaded: bool
@@ -123,9 +137,7 @@ class MigrationSnapshot:
 
     @property
     def azure_creds_missing(self) -> list[str]:
-        if self.azure_creds_from_settings:
-            return []
-        return [k for k in _AZURE_CRED_KEYS if k not in self.azure_creds_collected]
+        return [key for key in AZURE_CREDENTIAL_FIELDS if key not in self.azure_creds_collected]
 
     @property
     def cloud_creds_ready(self) -> bool:
@@ -144,6 +156,10 @@ class MigrationSnapshot:
     @property
     def storage_ready(self) -> bool:
         return bool(self.storage.get("provisioned"))
+
+    @property
+    def storage_reuse(self) -> dict[str, Any] | None:
+        return self.storage.get("reuse")
 
     @property
     def metadata_ready(self) -> bool:
@@ -170,7 +186,7 @@ def build_snapshot(
 ) -> MigrationSnapshot:
     phase_data = session.get("phase_data", {}) or {}
     vault_config = phase_data.get("vault_config", {}) or {}
-    azure_creds = vault_config.get("azure_credentials", {}) or {}
+    azure_fields = saved_azure_fields(vault_config)
 
     source_system = phase_data.get("source_system") or session.get("source_system")
     plugin = source_registry.get_plugin(source_system) if source_system else None
@@ -186,14 +202,8 @@ def build_snapshot(
         or settings.azure_resource_group
         or DEFAULT_RESOURCE_GROUP,
         resource_group_set=bool(vault_config.get("resource_group")),
-        azure_creds_from_settings=bool(
-            settings.has_azure_service_principal and settings.azure_subscription_id
-        ) and not azure_creds,
-        azure_creds_collected=[
-            k for k in _AZURE_CRED_KEYS
-            if azure_creds.get(k) or (k == "client_secret" and vault_config.get("azure_credentials_in_vault"))
-        ],
-        azure_authenticated=bool(vault_config.get("azure_authenticated")),
+        azure_creds_collected=azure_fields,
+        azure_authenticated=bool(vault_config.get("azure_authenticated")) and len(azure_fields) == len(AZURE_CREDENTIAL_FIELDS),
         vault_name=vault_config.get("vault_name") if vault_config.get("vault_uri") else None,
         vault_uri=vault_config.get("vault_uri"),
         stored_secret_names=stored,
@@ -201,6 +211,8 @@ def build_snapshot(
         source_creds_from_settings=bool(source_system == "sap_s4" and settings.has_sap_api_credentials),
         storage=phase_data.get("storage_config", {}) or {},
         pipeline_tables=phase_data.get("pipeline_tables", []) or [],
+        sap_metadata_csv=phase_data.get("sap_metadata_csv", {}) or {},
+        sap_odata_connected=bool((phase_data.get("sap_odata_request") or {}).get("secret_name")),
         databricks=phase_data.get("databricks_config", {}) or {},
         databricks_pat_available="databricks-pat" in stored
         or bool(settings.databricks_token and "<" not in (settings.databricks_token or "")),
@@ -225,19 +237,60 @@ def derive_phase(s: MigrationSnapshot) -> MigrationPhase:
         return MigrationPhase.NOTEBOOKS_UPLOADED
     if s.databricks_ready:
         return MigrationPhase.DATABRICKS_PROVISIONED
-    if s.metadata_ready:
+    if s.metadata_ready or s.sap_metadata_csv:
         return MigrationPhase.METADATA_EXTRACTED
     if s.storage_ready:
         return MigrationPhase.STORAGE_PROVISIONED
     if s.vault_ready:
         return MigrationPhase.VAULT_SETUP
-    if s.cloud_creds_ready:
+    if s.cloud_creds_ready and s.azure_authenticated:
         return MigrationPhase.AZURE_AUTHENTICATED
     if s.cloud_target_set:
         return MigrationPhase.CLOUD_SELECTED
     if s.source_system:
         return MigrationPhase.SOURCE_CONFIGURED
     return MigrationPhase.INIT
+
+
+def completed_phases_for(session: dict[str, Any]) -> list[MigrationPhase]:
+    """Resolve setup milestones from saved facts, even when a chat turn skipped a phase."""
+    data = session.get("phase_data") or {}
+    source_selected = bool(data.get("source_system") or session.get("source_system"))
+    vault_config = data.get("vault_config") or {}
+    confirmed = {
+        MigrationPhase.INIT: source_selected,
+        MigrationPhase.SOURCE_CONFIGURED: source_selected,
+        MigrationPhase.CLOUD_SELECTED: bool(session.get("cloud_provider") and data.get("cloud_region")),
+        MigrationPhase.AZURE_AUTHENTICATED: bool(vault_config.get("azure_authenticated"))
+        and len(saved_azure_fields(vault_config)) == len(AZURE_CREDENTIAL_FIELDS),
+    }
+    recorded = set(session.get("completed_phases") or [])
+    return [
+        phase for phase in MigrationPhase
+        if phase != session.get("migration_phase") and confirmed.get(phase, phase in recorded)
+    ]
+
+
+def vault_setup_prompt(s: MigrationSnapshot) -> str:
+    if s.resource_group_set:
+        return f"For resource group **{s.resource_group}**, would you like to create a Key Vault or use an existing one?"
+    return f"Which Azure resource group should we use? Choose **Use {s.resource_group}** or **Use a different resource group**."
+
+
+def azure_credentials_prompt(fields: list[str]) -> str:
+    labels = {"tenant_id": "tenant GUID", "client_id": "application GUID", "client_secret": "secret value", "subscription_id": "subscription GUID"}
+    template = "\n".join(f"{field}: <{labels[field]}>" for field in fields)
+    return f"Enter the Azure service principal details for this migration, one per line.\n\n```text\n{template}\n```"
+
+
+def azure_sign_in_prompt(s: MigrationSnapshot) -> str | None:
+    if s.vault_ready and s.azure_creds_missing == ["client_secret"]:
+        return "Reconnect Azure with the client secret for this migration to continue."
+    if s.azure_creds_missing:
+        return azure_credentials_prompt(s.azure_creds_missing)
+    if not s.azure_authenticated:
+        return "Choose **Verify Azure credentials** to connect this chat to the selected subscription."
+    return None
 
 
 def next_step(s: MigrationSnapshot) -> str:
@@ -252,22 +305,25 @@ def next_step(s: MigrationSnapshot) -> str:
             f"Explain that automated provisioning is currently available for Azure only; "
             f"{s.cloud_provider.upper()} support is coming. Offer to switch to Azure."
         )
-    if s.azure_creds_missing:
-        return (
-            "Collect Azure service principal credentials. Still missing: "
-            + ", ".join(s.azure_creds_missing)
-            + ". Offer the step-by-step guide if they don't have them."
-        )
+    if prompt := azure_sign_in_prompt(s):
+        return prompt
     if not s.vault_ready:
-        return "Confirm the resource group (default shown above), then either call create_secrets_vault or, if the user already has a vault, use_existing_vault."
+        return vault_setup_prompt(s)
+    if not s.storage_ready:
+        reuse = s.storage_reuse
+        if reuse is None:
+            return STORAGE_CHOICE_PROMPT
+        if reuse.get("missing_containers"):
+            return "Review the missing containers for the existing storage account. Call create_missing_storage_containers only if requested."
+        return "Ask for the existing storage account name, then call use_existing_storage with that name."
+    if s.source_system == "sap_s4" and not s.metadata_ready:
+        return f"Offer **{SAP_METADATA_ACTION}**. Use the SAP OData connection form and ask for the entity name."
     if s.source_creds_missing:
         return (
             f"Collect {s.source_display or 'source'} connection details. Still missing: "
             + ", ".join(s.source_creds_missing)
             + ". The user should paste them as `key: value` pairs."
         )
-    if not s.storage_ready:
-        return "Call provision_storage."
     if not s.metadata_ready:
         return "Call extract_source_metadata."
     if not s.databricks_ready:
@@ -301,14 +357,22 @@ def suggestions_for(s: MigrationSnapshot, source_names: list[str], approval_pend
         return ["Switch to Azure"]
     if s.azure_creds_missing:
         return ["I have my credentials", "Service principal guide"]
+    if not s.azure_authenticated:
+        return ["Verify Azure credentials", "Service principal guide"]
     if not s.vault_ready:
         if s.resource_group_set:
-            return ["Create a new Key Vault", "Use an existing Key Vault"]
-        return [f"Use {s.resource_group}", "Use a different resource group"]
+            return ["Create a new Key Vault", "Use an existing Key Vault", "List Key Vaults"]
+        return [f"Use {s.resource_group}", "Use a different resource group", "List Key Vaults"]
+    if not s.storage_ready:
+        if s.storage_reuse is not None:
+            if s.storage_reuse.get("missing_containers"):
+                return ["Create missing containers", "Use existing storage", "Create storage"]
+            return []
+        return ["Create storage", "Use existing storage", "What will be created?"]
+    if s.source_system == "sap_s4" and not s.metadata_ready:
+        return [SAP_METADATA_ACTION, SAP_ODATA_CHANGE_ACTION] if s.sap_odata_connected else [SAP_METADATA_ACTION]
     if s.source_creds_missing:
         return ["Which credentials do you need?"]
-    if not s.storage_ready:
-        return ["Create storage", "What will be created?"]
     if not s.metadata_ready:
         return ["Extract metadata", "Which tables will be scanned?"]
     if not s.databricks_ready:
@@ -328,9 +392,7 @@ def render_status(s: MigrationSnapshot) -> str:
     def yes_no(flag: bool, yes: str, no: str = "not yet") -> str:
         return yes if flag else no
 
-    if s.azure_creds_from_settings:
-        azure_line = "available from server configuration"
-    elif s.azure_creds_missing:
+    if s.azure_creds_missing:
         azure_line = (
             f"collected: {', '.join(s.azure_creds_collected) or 'none'}; "
             f"missing: {', '.join(s.azure_creds_missing)}"
@@ -371,7 +433,7 @@ def render_status(s: MigrationSnapshot) -> str:
         f"- Source system: {source_line}",
         f"- Target cloud: {s.cloud_provider or 'not selected'}",
         f"- Region: {(s.cloud_region or 'not selected') + region_display}",
-        f"- Resource group: {s.resource_group}",
+        f"- Resource group: {s.resource_group}" + ("" if s.resource_group_set else " (default, awaiting selection)"),
         f"- Azure credentials: {azure_line}" if s.cloud_provider in (None, "azure") else "",
         f"- Secrets vault: {yes_no(s.vault_ready, f'{s.vault_name} ({s.vault_uri})')}",
         f"- Source credentials: {source_creds_line}",

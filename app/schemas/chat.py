@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 
 # ---------------------------------------------------------------------------
@@ -50,10 +50,20 @@ class ApprovalItem(BaseModel):
 # Chat request / response
 # ---------------------------------------------------------------------------
 
+class SapODataInput(BaseModel):
+    gateway_url: str = Field(min_length=1, max_length=512)
+    service_name: str = Field(min_length=1, max_length=128)
+    client_id: str = Field(pattern=r"^[0-9]{3}$")
+    username: str = Field(min_length=1, max_length=256)
+    password: SecretStr = Field(min_length=1, max_length=4096)
+
+
 class ChatRequest(BaseModel):
     message: str = Field(default="")  # empty string allowed when approval_id is set
     approval_id: str | None = None
     approve: bool | None = None
+    sap_odata: SapODataInput | None = None
+    azure_client_secret: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
 
 
 class ChatResponse(BaseModel):
@@ -78,6 +88,7 @@ class SessionStatusResponse(BaseModel):
     completed_phases: list[str]
     pending_approvals: list[ApprovalItem]
     phase_data: dict[str, Any]
+    suggestions: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

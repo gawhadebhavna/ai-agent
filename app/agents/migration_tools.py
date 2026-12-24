@@ -11,16 +11,25 @@ interrupt). Tools return plain-text results the LLM relays to the user.
 import re
 from typing import TYPE_CHECKING, Any, Literal
 
+from azure.core.exceptions import AzureError, HttpResponseError, ResourceNotFoundError
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langgraph.types import interrupt
 
 from app.agents.migration_progress import (
     AZURE_REGIONS,
+    MigrationSnapshot,
     REGIONS_BY_PROVIDER,
+    SAP_METADATA_ACTION,
+    STORAGE_CHOICE_PROMPT,
+    STORAGE_CONTAINERS,
+    azure_credentials_prompt,
+    azure_sign_in_prompt,
     normalize_region,
+    vault_setup_prompt,
 )
 from app.core.logging import get_logger
+from app.services.azure import azure_request_details
 
 if TYPE_CHECKING:
     from app.agents.migration_orchestrator import MigrationOrchestratorService
@@ -38,6 +47,49 @@ _NEGATIVE = re.compile(
 )
 _RG_NAME = re.compile(r"^[A-Za-z0-9_\-.()]{1,90}$")
 _VAULT_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9-]{1,22}[A-Za-z0-9]$")
+_STORAGE_NAME = re.compile(r"[a-z0-9]{3,24}")
+_USE_EXISTING_STORAGE = re.compile(
+    r"(?:use (?:an? )?existing|reuse) (?:azure )?(?:storage(?: account)?(?: (?:named )?`?(?P<named>[a-z0-9]{3,24})`?)?"
+    r"|`?(?P<name>[a-z0-9]{3,24})`?)(?:,? do not create (?:a )?new(?: one)?)?",
+)
+_CREATE_STORAGE = re.compile(r"create (?:a )?(?:new )?(?:azure )?storage(?: account)?(?: (?:named )?`?(?P<name>[a-z0-9]{3,24})`?)?")
+
+
+def route_azure_setup_message(snap: MigrationSnapshot, message: str, credentials_submitted: bool = False) -> tuple[str, dict] | None:
+    """Keep the chat's setup buttons and short storage replies deterministic."""
+    if snap.cloud_provider != "azure":
+        return None
+    text = message.strip().casefold().rstrip(".!")
+    if not snap.cloud_region and (region := normalize_region("azure", text)):
+        return "set_cloud_target", {"provider": "azure", "region": region}
+    if (credentials_submitted and snap.cloud_target_set) or text in {"i have my credentials", "verify azure credentials"}:
+        return "verify_azure_credentials", {}
+    if text == "list key vaults":
+        return "list_key_vaults", {}
+    if not snap.vault_ready:
+        if text == f"use {snap.resource_group.casefold()}":
+            return "set_resource_group", {"name": snap.resource_group}
+        if text == "use a different resource group":
+            return "set_resource_group", {"name": None}
+        if text == "create a new key vault":
+            return "create_secrets_vault", {}
+        return None
+    if snap.storage_ready:
+        return None
+    if match := _USE_EXISTING_STORAGE.fullmatch(text):
+        if match["name"] not in {"vault", "account", "container", "containers"}:
+            return "use_existing_storage", {"account_name": match["named"] or match["name"]}
+    if text == "create missing containers":
+        return "create_missing_storage_containers", {}
+    if snap.storage_reuse is not None:
+        if match := _CREATE_STORAGE.fullmatch(text):
+            return "provision_storage", {"account_name": match["name"]}
+        name = text.strip("`\"'")
+        if _STORAGE_NAME.fullmatch(name) and name not in {
+            "yes", "okay", "retry", "cancel", "continue", "next", "approve", "reject", "proceed", "help", "thanks",
+        }:
+            return "use_existing_storage", {"account_name": name}
+    return None
 
 
 def _session_id(config: RunnableConfig) -> str:
@@ -59,10 +111,10 @@ def _request_approval(
     if isinstance(decision, dict) and decision.get("approved") is not None:
         return bool(decision["approved"]), ""
     reply = (decision.get("reply") if isinstance(decision, dict) else str(decision or "")) or ""
-    first_line = reply.strip().splitlines()[0] if reply.strip() else ""
-    if _AFFIRMATIVE.match(first_line):
+    answer = reply.strip()
+    if _AFFIRMATIVE.fullmatch(answer):
         return True, ""
-    if _NEGATIVE.match(first_line):
+    if _NEGATIVE.fullmatch(answer):
         return False, ""
     return False, reply
 
@@ -125,7 +177,7 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
         """Record the source system to migrate from. Use 'sap_s4' for SAP S/4HANA or ECC, 'oracle' for Oracle Database."""
         sid = _session_id(config)
         snap = svc.snapshot(sid)
-        if snap.metadata_ready and snap.source_system and snap.source_system != source_id:
+        if (snap.metadata_ready or snap.sap_metadata_csv) and snap.source_system and snap.source_system != source_id:
             return (
                 f"ERROR: metadata has already been extracted from {snap.source_display}. "
                 "Changing the source requires a new migration session."
@@ -165,21 +217,28 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
             )
         repo.update_phase(sid, current_phase(sid), phase_data_patch={"cloud_region": code}, cloud_provider=provider)
         display = REGIONS_BY_PROVIDER[provider][code]
+        if provider == "azure" and (prompt := azure_sign_in_prompt(svc.snapshot(sid))):
+            return f"Target set to **Azure in {display}**.\n\n{prompt}"
         note = "" if provider == "azure" else f" Note: automated provisioning is Azure-only today; {provider.upper()} is not yet automated."
         return f"Saved target: {provider.upper()} in {display} ({code}).{note}"
 
     @tool
-    def set_resource_group(name: str, config: RunnableConfig) -> str:
+    def set_resource_group(config: RunnableConfig, name: str | None = None) -> str:
         """Record the Azure resource group to create all migration resources in (created if it does not exist)."""
         sid = _session_id(config)
+        snap = svc.snapshot(sid)
+        if prompt := azure_sign_in_prompt(snap):
+            return prompt
+        if name is None:
+            return "Enter the Azure resource group name you want to use."
         name = name.strip()
         if not _RG_NAME.match(name) or name.endswith("."):
             return "ERROR: invalid resource group name. Use 1-90 letters, digits, '-', '_', '.', '(' or ')', not ending with '.'."
-        snap = svc.snapshot(sid)
         if snap.vault_ready and snap.resource_group != name:
             return f"ERROR: the vault already exists in resource group {snap.resource_group}; it cannot be changed now."
         patch_vault_config(sid, {"resource_group": name})
-        return f"Saved resource group: {name}."
+        message = f"Selected resource group **{name}**."
+        return message if snap.vault_ready else f"{message}\n\n{vault_setup_prompt(svc.snapshot(sid))}"
 
     # ------------------------------------------------------------------
     # Azure authentication
@@ -190,38 +249,88 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
         """Check that the Azure service principal credentials work and can see the subscription."""
         sid = _session_id(config)
         snap = svc.snapshot(sid)
+        if snap.cloud_provider != "azure" or not snap.cloud_region:
+            return "Select Azure and a target region before connecting the service principal."
         if snap.azure_creds_missing:
-            return f"ERROR: credentials incomplete. Missing: {', '.join(snap.azure_creds_missing)}."
+            return azure_credentials_prompt(snap.azure_creds_missing)
         try:
             from azure.mgmt.subscription import SubscriptionClient
 
-            credential = svc._get_azure_credential(sid)
+            credential = svc._get_azure_credential(sid, verified=False)
             sub_id = svc._get_azure_subscription_id(sid)
-            sub = SubscriptionClient(credential).subscriptions.get(sub_id)
-            patch_vault_config(sid, {"azure_authenticated": True})
-            creds = (session(sid).get("phase_data", {}).get("vault_config", {}) or {}).get("azure_credentials", {}) or {}
-            origin = "credentials supplied in this chat" if creds.get("client_id") else "server-configured (.env) credentials"
-            client_id = creds.get("client_id") or svc._settings.azure_client_id or "unknown"
-            return (
-                f"Verified using {origin}: service principal client ID {client_id}, "
-                f"subscription '{sub.display_name}' ({sub_id})."
+            with SubscriptionClient(credential) as client:
+                sub = client.subscriptions.get(sub_id)
+            message = f"Azure verified this chat's service principal for subscription **{sub.display_name}**."
+        except ValueError as exc:
+            return f"ERROR: {exc}"
+        except HttpResponseError as exc:
+            code = getattr(exc.error, "code", None)
+            if exc.status_code != 403 or code != "AuthorizationFailed":
+                text = str(exc)
+                secret_rejected = any(code in text for code in ("AADSTS7000215", "AADSTS7000222"))
+                svc.invalidate_azure_credentials(sid, discard_secret=secret_rejected)
+                if secret_rejected:
+                    if snap.vault_ready:
+                        return "ERROR: Azure rejected the client secret. Enter a current secret value in the Azure reconnection form."
+                    return "ERROR: Azure rejected the client secret. Enter a current secret **value** using `client_secret: <value>`."
+                return (
+                    f"ERROR: Azure could not verify the selected subscription ({azure_request_details(exc)}). "
+                    "Check the tenant, client and subscription IDs."
+                )
+            message = (
+                "Azure accepted this chat's sign-in. Subscription details are restricted. "
+                "Choose a resource group this service principal can access."
             )
         except Exception as exc:
-            text = str(exc)
-            if "AADSTS7000215" in text:
-                vault_config = dict(session(sid).get("phase_data", {}).get("vault_config", {}) or {})
-                creds = dict(vault_config.get("azure_credentials", {}) or {})
-                creds.pop("client_secret", None)
-                patch_vault_config(sid, {"azure_credentials": creds, "azure_authenticated": False})
-            elif "AADSTS" not in text and "AuthorizationFailed" in text:
-                patch_vault_config(sid, {"azure_authenticated": True})
-                return "Credentials are valid, but the service principal cannot read the subscription (needs Reader/Contributor). Resource creation may fail until Contributor is granted."
-            logger.warning("verify_azure_credentials failed: %s", exc, extra={"phase": "-", "session_id": sid})
-            return f"ERROR: {_explain_azure_error(exc)}"
+            svc.invalidate_azure_credentials(sid)
+            logger.warning("Azure verification failed (%s)", type(exc).__name__, extra={"phase": "-", "session_id": sid})
+            return "ERROR: Azure could not verify this connection. Check the tenant, client and subscription IDs and retry."
+
+        patch_vault_config(sid, {"azure_authenticated": True})
+        if snap.vault_ready:
+            phase_data = session(sid)["phase_data"]
+            if not (phase_data.get("vault_config") or {}).get("azure_credentials_in_vault"):
+                svc.secure_azure_credentials(sid)
+            if (phase_data.get("sap_odata_request") or {}).get("connection_required"):
+                return message + " Continue with the SAP OData connection form."
+            return message
+        return f"{message}\n\n{vault_setup_prompt(svc.snapshot(sid))}"
 
     # ------------------------------------------------------------------
     # Provisioning (approval-gated)
     # ------------------------------------------------------------------
+
+    @tool
+    def list_key_vaults(config: RunnableConfig) -> str:
+        """List existing Azure Key Vault names the current credentials can see. This is read-only.
+
+        Call when asked which vaults exist, including before selecting an existing vault.
+        """
+        sid = _session_id(config)
+        snap = svc.snapshot(sid)
+        if snap.cloud_provider != "azure":
+            return "ERROR: Select Azure to list Key Vaults."
+        if prompt := azure_sign_in_prompt(snap):
+            return prompt
+        group = snap.resource_group if snap.resource_group_set else None
+        scope = f"resource group **{group}**" if group else "the selected subscription"
+        try:
+            vaults = svc._build_secrets_backend("azure", sid).list_vaults(resource_group=group)
+        except HttpResponseError as exc:
+            detail = azure_request_details(exc)
+            if exc.status_code == 403:
+                return f"ERROR: Azure denied permission to list Key Vaults in {scope} ({detail}). You can enter a vault name or URI if you have access to it."
+            return f"ERROR: Azure could not list Key Vaults in {scope} ({detail})."
+        except ValueError as exc:
+            return f"ERROR: {exc}"
+        except ImportError:
+            return "ERROR: The backend needs the Azure SDK packages from requirements.txt to list Key Vaults."
+        except AzureError:
+            return "ERROR: The backend could not reach Azure to list Key Vaults. Check connectivity and retry."
+        if not vaults:
+            return f"Azure returned no visible Key Vaults in {scope}."
+        names = "\n".join(f"- `{vault['name']}`" for vault in sorted(vaults, key=lambda vault: vault["name"].lower()))
+        return f"Key Vaults visible in {scope}:\n\n{names}\n\nEnter a vault name to use it for this migration."
 
     @tool
     def create_secrets_vault(config: RunnableConfig) -> str:
@@ -234,8 +343,10 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
             return "ERROR: choose the target cloud and region first."
         if snap.cloud_provider != "azure":
             return f"ERROR: automated vault creation is only available for Azure (current: {snap.cloud_provider})."
-        if snap.azure_creds_missing:
-            return f"ERROR: Azure credentials missing: {', '.join(snap.azure_creds_missing)}."
+        if prompt := azure_sign_in_prompt(snap):
+            return prompt
+        if not snap.resource_group_set:
+            return vault_setup_prompt(snap)
 
         vault_name = f"migration-vault-{sid[:8]}"
         approved, reply = _request_approval(
@@ -268,7 +379,10 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
         extra = f" Stored previously provided secrets: {', '.join(stored)}." if stored else ""
         if failed:
             extra += f" Failed to store: {', '.join(failed)}."
-        return f"SUCCESS: Key Vault {vault_name} created in {snap.resource_group} ({snap.cloud_region}). URI: {vault_uri}.{extra}"
+        return (
+            f"Key Vault `{vault_name}` was created in **{snap.resource_group}** "
+            f"({AZURE_REGIONS.get(snap.cloud_region, snap.cloud_region)}).{extra}\n\n{STORAGE_CHOICE_PROMPT}"
+        )
 
     @tool
     def use_existing_vault(vault_name: str, config: RunnableConfig) -> str:
@@ -292,25 +406,43 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
             return f"ERROR: vault {snap.vault_name} is already configured for this migration; switching vaults now would orphan stored secrets."
         if snap.cloud_provider != "azure":
             return "ERROR: existing-vault support is Azure-only; set the cloud target to Azure first."
-        if snap.azure_creds_missing:
-            return f"ERROR: Azure credentials missing: {', '.join(snap.azure_creds_missing)}."
+        if prompt := azure_sign_in_prompt(snap):
+            return prompt
 
         found_rg, found_region = None, None
+        match = None
         try:
             from azure.mgmt.keyvault import KeyVaultManagementClient
 
-            kv_client = KeyVaultManagementClient(svc._get_azure_credential(sid), svc._get_azure_subscription_id(sid))
-            match = next((v for v in kv_client.vaults.list_by_subscription() if v.name.lower() == name.lower()), None)
+            credential, subscription_id = svc._get_azure_credential(sid), svc._get_azure_subscription_id(sid)
+            with KeyVaultManagementClient(credential, subscription_id) as client:
+                if snap.resource_group_set:
+                    try:
+                        match = client.vaults.get(snap.resource_group, name)
+                    except ResourceNotFoundError:
+                        pass
+                if match is None:
+                    match = next((v for v in client.vaults.list_by_subscription() if v.name.lower() == name.lower()), None)
             if match is not None:
                 name, found_region, found_rg = match.name, match.location, match.id.split("/")[4]
         except Exception as exc:
-            logger.info("use_existing_vault: lookup skipped: %s", exc, extra={"phase": "-", "session_id": sid})
+            logger.info("Key Vault management lookup unavailable (%s)", type(exc).__name__, extra={"phase": "-", "session_id": sid})
+
+        tenant_mismatch = (
+            f"ERROR: Key Vault `{name}` belongs to a different Microsoft Entra tenant. "
+            "Enter the tenant, client, client secret and subscription for that vault in this migration chat."
+        )
+        vault_tenant = getattr(getattr(match, "properties", None), "tenant_id", None)
+        if vault_tenant and str(vault_tenant).lower() != svc._session_azure_creds(sid)["tenant_id"].lower():
+            return tenant_mismatch
 
         try:
             backend = svc._build_secrets_backend("azure", sid)
             secret_count = len(backend.get_secret_names(name))
         except Exception as exc:
             text = str(exc)
+            if any(reason in text.lower() for reason in ("not configured to acquire tokens for tenant", "akv10032", "invalid issuer")):
+                return tenant_mismatch
             if any(s in text for s in ("getaddrinfo", "Failed to resolve", "Name or service not known", "NameResolution", "No such host")):
                 return f"ERROR: no Key Vault named '{name}' was found (https://{name}.vault.azure.net does not resolve). Ask the user to check the name."
             if "Forbidden" in text or "403" in text or "does not have secrets list permission" in text:
@@ -327,6 +459,7 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
             "vault_service": "Azure Key Vault",
             "vault_existing": True,
             "azure_authenticated": True,
+            "resource_group": snap.resource_group if snap.resource_group_set else found_rg or snap.resource_group,
         })
         stored, failed = svc.flush_pending_secrets(sid)
         if svc.secure_azure_credentials(sid):
@@ -340,20 +473,90 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
             notes.append(f"stored previously provided secrets: {', '.join(stored)}")
         if failed:
             notes.append(f"FAILED to store: {', '.join(failed)} (the service principal may lack Set permission)")
-        return f"SUCCESS: using existing Key Vault {name} ({'; '.join(notes)})."
+        return f"Using existing Key Vault `{name}` ({', '.join(notes)}).\n\n{STORAGE_CHOICE_PROMPT}"
+
+    def existing_storage_message(sid: str, account: str, approved: list[str] | None = None) -> str:
+        try:
+            missing = svc._use_existing_storage_real(sid, account, approved)
+        except ImportError:
+            return "ERROR: Install the Azure SDK dependencies from requirements.txt and retry."
+        except (RuntimeError, ValueError) as exc:
+            return f"ERROR: {exc}"
+        if missing:
+            names = ", ".join(f"`{name}`" for name in missing)
+            message = f"Existing storage account `{account}` is missing {names}. Choose **Create missing containers** to review the changes."
+            return f"The missing containers changed since the approval was shown. {message}" if approved else message
+        return f"**Storage is ready.** Using the existing account `{account}` with all four migration containers."
 
     @tool
-    def provision_storage(config: RunnableConfig) -> str:
-        """Create the Azure storage account with landing, metadata, bronze and silver containers. Shows an approval card first."""
+    def use_existing_storage(config: RunnableConfig, account_name: str | None = None) -> str:
+        """Reuse an existing Azure storage account. Call without a name to ask for it.
+
+        This checks the account and its containers using Azure. If containers are missing, offer
+        create_missing_storage_containers. Never call provision_storage to attach an account.
+        """
+        sid = _session_id(config)
+        snap = svc.snapshot(sid)
+        if snap.storage_ready:
+            return f"Storage already configured for this migration: `{snap.storage.get('storage_account')}`."
+        if not snap.vault_ready or snap.cloud_provider != "azure" or not snap.cloud_region:
+            return "ERROR: Configure the Azure target and Key Vault before choosing storage."
+        if prompt := azure_sign_in_prompt(snap):
+            return prompt
+        if account_name is not None and not _STORAGE_NAME.fullmatch(account_name):
+            return "ERROR: Enter the Azure storage account name using 3–24 lowercase letters or digits."
+        repo.patch_phase_data(sid, {"storage_config": {"reuse": {}}})
+        if account_name is None:
+            return f"What is the existing Azure storage account name in resource group **{snap.resource_group}**?"
+        return existing_storage_message(sid, account_name)
+
+    @tool
+    def create_missing_storage_containers(config: RunnableConfig) -> str:
+        """Request approval to create only the missing containers on the selected existing Azure storage account."""
+        sid = _session_id(config)
+        snap = svc.snapshot(sid)
+        if prompt := azure_sign_in_prompt(snap):
+            return prompt
+        reuse = snap.storage_reuse or {}
+        account = reuse.get("account_name")
+        missing = reuse.get("missing_containers")
+        if snap.storage_ready or not account or not missing:
+            return "ERROR: Select an existing storage account and check its containers first."
+        approved, reply = _request_approval(
+            "create_missing_storage_containers", "Create missing containers in existing storage",
+            {"Storage account": account, "Containers": ", ".join(missing), "Resource group": snap.resource_group},
+            "Azure Blob Containers",
+        )
+        if not approved:
+            return _not_approved(reply, "create_missing_storage_containers")
+        return existing_storage_message(sid, account, missing)
+
+    @tool
+    def provision_storage(config: RunnableConfig, account_name: str | None = None) -> str:
+        """Create Azure storage with landing, metadata, bronze and silver containers after approval.
+
+        Pass account_name only if the user specifies a name. Otherwise use the session's default.
+        """
         sid = _session_id(config)
         snap = svc.snapshot(sid)
         if snap.storage_ready:
             return f"Storage already provisioned: {snap.storage.get('storage_account')}."
         if not snap.vault_ready:
             return "ERROR: create the Key Vault first (storage keys are stored there)."
+        if snap.cloud_provider != "azure" or not snap.cloud_region:
+            return "ERROR: Select Azure and a deployment region first."
+        if prompt := azure_sign_in_prompt(snap):
+            return prompt
 
-        account = re.sub(r"[^a-z0-9]", "", f"migstore{sid[:6]}".lower())[:24]
-        containers = ["landing", "metadata", "bronze", "silver"]
+        account = account_name if account_name is not None else f"migstore{sid[:6]}".lower()
+        if not _STORAGE_NAME.fullmatch(account):
+            return "ERROR: Use a storage account name with 3–24 lowercase letters or digits."
+        if snap.storage_reuse is not None:
+            message = config["configurable"].get("user_message", "").strip().casefold().rstrip(".!")
+            if not _CREATE_STORAGE.fullmatch(message):
+                return "Enter the existing storage account name, or choose **Create storage** to switch to a new account."
+            repo.patch_phase_data(sid, {"storage_config": {}})
+        containers = list(STORAGE_CONTAINERS)
         approved, reply = _request_approval(
             "provision_storage",
             "Create Azure Storage account",
@@ -373,9 +576,11 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
                  "region": snap.cloud_region, "containers": containers},
                 sid, current_phase(sid),
             )
-        except Exception as exc:
+        except ImportError:
+            return "ERROR: Install the backend dependencies from requirements.txt and retry storage creation."
+        except (RuntimeError, ValueError) as exc:
             logger.warning("provision_storage failed: %s", exc, extra={"phase": "-", "session_id": sid})
-            return f"ERROR: storage creation failed. {_explain_azure_error(exc)}"
+            return f"ERROR: {exc}"
 
     @tool
     def extract_source_metadata(config: RunnableConfig) -> str:
@@ -386,6 +591,8 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
             return "ERROR: no source system selected."
         if not snap.storage_ready:
             return "ERROR: provision storage first."
+        if snap.source_system == "sap_s4":
+            return f"Choose **{SAP_METADATA_ACTION}**, complete the SAP OData connection form if needed, and enter the entity name."
         if snap.source_creds_missing:
             return f"ERROR: source credentials missing: {', '.join(snap.source_creds_missing)}. Ask the user for them."
         try:
@@ -506,8 +713,11 @@ def build_migration_tools(svc: "MigrationOrchestratorService") -> list:
         set_cloud_target,
         set_resource_group,
         verify_azure_credentials,
+        list_key_vaults,
         create_secrets_vault,
         use_existing_vault,
+        use_existing_storage,
+        create_missing_storage_containers,
         provision_storage,
         extract_source_metadata,
         provision_databricks,

@@ -10,23 +10,28 @@ UTC = timezone.utc
 from pathlib import Path
 from typing import Any
 
-# Patterns used to detect and redact credential-like values before persistence
-_CRED_PATTERNS = [
-    re.compile(r"(?i)(password|passwd|pwd|secret|api[_-]?key|token|client_secret)"),
-]
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    r'''(?i)(\b(?:password|passwd|pwd|client[_ -]?secret|secret[_ -]?value|secret|api[_-]?key|token)\b["'`]?[ \t]*[:=][ \t]*)'''
+    r'''(<[^>\r\n]*>|"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s,;'"`]+)'''
+)
+_CREDENTIAL_HEADER = re.compile(r"(?i)(\bAuthorization[ \t]*:[ \t]*(?:Basic|Bearer)[ \t]+)[^\s'\"]+")
+_COOKIE_HEADER = re.compile(r"(?im)(\bCookie[ \t]*:[ \t]*)(?=[\w-]+=)[^\r\n]+")
+_BARE_USER_CREDENTIAL = re.compile(
+    r"""(?i)(\b(?:password|passwd|pwd|secret|api[_-]?key|token|client_secret)\b[ \t]+)["']?[^\s"',;}{:=]+"""
+)
+_PLACEHOLDERS = {"<value>", "<secret value>", "<your-secret-value>", "<paste value here>", "<the actual value>"}
 
 
-def _redact_message(text: str) -> str:
-    """Return text with credentials replaced by [REDACTED]."""
-    for pattern in _CRED_PATTERNS:
-        if pattern.search(text):
-            # Redact the entire value after known keywords
-            text = re.sub(
-                r"(?i)(\b(?:password|passwd|pwd|secret|api[_-]?key|token|client_secret)\b\s*[=:\"' ]+)([^\s\"',;}{]+)",
-                r"\1[REDACTED]",
-                text,
-            )
-    return text
+def _redact_message(text: str, *, assistant: bool = False) -> str:
+    def redact_value(match: re.Match) -> str:
+        if assistant and match[2].lower() in _PLACEHOLDERS:
+            return match[0]
+        return f"{match[1]}[REDACTED]"
+
+    text = _CREDENTIAL_HEADER.sub(r"\1[REDACTED]", text)
+    text = _COOKIE_HEADER.sub(r"\1[REDACTED]", text)
+    text = _CREDENTIAL_ASSIGNMENT.sub(redact_value, text)
+    return text if assistant else _BARE_USER_CREDENTIAL.sub(r"\1[REDACTED]", text)
 
 
 class SessionRepository:
@@ -123,6 +128,12 @@ class SessionRepository:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def delete_session(self, session_id: str) -> bool:
+        with closing(sqlite3.connect(self._db_path)) as conn, conn:
+            conn.execute("DELETE FROM conversation_history WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM pending_approvals WHERE session_id = ?", (session_id,))
+            return conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,)).rowcount == 1
+
     def update_phase(
         self,
         session_id: str,
@@ -190,7 +201,7 @@ class SessionRepository:
     # ------------------------------------------------------------------
 
     def append_message(self, session_id: str, role: str, content: str) -> None:
-        redacted = _redact_message(content)
+        redacted = _redact_message(content, assistant=role == "assistant")
         now = datetime.now(UTC).isoformat()
         with closing(sqlite3.connect(self._db_path)) as conn:
             conn.execute(
@@ -208,7 +219,7 @@ class SessionRepository:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """
-                SELECT role, redacted_content AS content, timestamp
+                SELECT role, CASE WHEN role = 'assistant' THEN content ELSE redacted_content END AS content, timestamp
                 FROM conversation_history
                 WHERE session_id = ?
                 ORDER BY id DESC
@@ -216,7 +227,11 @@ class SessionRepository:
                 """,
                 (session_id, limit),
             ).fetchall()
-        return list(reversed([dict(r) for r in rows]))
+        history = [dict(row) for row in reversed(rows)]
+        for entry in history:
+            if entry["role"] == "assistant":
+                entry["content"] = _redact_message(entry["content"], assistant=True)
+        return history
 
     def get_raw_history(self, session_id: str, limit: int = 20) -> list[dict[str, Any]]:
         """Return raw (un-redacted) history for LLM context injection (credentials stay in mem)."""

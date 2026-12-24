@@ -80,6 +80,18 @@ Use `SSL_VERIFY=false` only as a temporary fallback.
 
 Keep `.env` local only. Do not commit AWS credentials to source control.
 
+## SAP OData metadata CSV
+
+After selecting a Key Vault and storage account in a SAP S/4HANA chat, choose **Generate SAP metadata CSV**. Enter the Gateway HTTPS address, OData V2 service name (such as `API_SALES_ORDER_SRV`), SAP client ID, and SAP username and password. The app builds the `$metadata` URL and verifies the connection before asking for an entity such as `A_SalesOrder`.
+
+For another entity in the same service, enter its name or ask for its metadata in the same chat. The CSV retains the fields for previously exported entities. To connect to another service, choose **Change SAP service** or enter the new service in the form shown when the requested table cannot be found.
+
+Set `SAP_ODATA_ALLOWED_ORIGINS` to the approved HTTPS Gateway origins, separated by commas. When one origin is configured, the form fills it in. Use `SSL_CA_BUNDLE` when the Gateway certificate uses a private CA. The chat stores the connection in its selected Key Vault and writes the CSV to `landing/config/sap_metadata_config/sap_metadata_config.csv` in its selected storage account. The session's Azure identity needs secret read/write access to the vault and read/write access to blobs in `landing`.
+
+Run the backend on a machine with a route to the SAP Gateway. For a private Gateway, verify that the backend host can reach its HTTPS port over the relevant VPN or private network.
+
+Azure chat connections use an encrypted copy of the client secret to sign in after a backend restart. For local development, keep the generated `.azure-key` sidecar with the SQLite database and restrict access to both files. For deployed environments, set `AZURE_TARGET_CREDENTIAL_KEY` to a stable Fernet key from the environment's secret store. Older chats that lost their client secret can recover through the **Reconnect Azure** form.
+
 ## Key Endpoints
 
 - `GET /health`

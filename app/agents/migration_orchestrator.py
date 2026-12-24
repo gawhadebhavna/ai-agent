@@ -14,19 +14,26 @@ import requests
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
+from pydantic import SecretStr
 
 from app.agents.chat_agent import build_chat_agent
 from app.agents.migration_progress import (
+    AZURE_CREDENTIAL_FIELDS,
     AZURE_REGIONS,
+    STORAGE_CONTAINERS,
     MigrationSnapshot,
+    azure_credentials_prompt,
     build_snapshot,
+    completed_phases_for,
     derive_phase,
     next_step,
     render_status,
+    saved_azure_fields,
     suggestions_for,
 )
-from app.agents.migration_tools import build_migration_tools
+from app.agents.migration_tools import build_migration_tools, route_azure_setup_message
 from app.agents.model_factory import build_runtime_chat_model
+from app.agents.sap_metadata import handle_sap_metadata_message
 from app.agents.secret_capture import capture_credentials
 from app.agents.secrets_tools import build_secrets_backend
 from app.agents.source_registry import SourceSystemRegistry
@@ -38,23 +45,45 @@ from app.schemas.chat import (
     ChatResponse,
     ChatStatus,
     MigrationPhase,
+    SapODataInput,
     SessionCreateResponse,
 )
+from app.services.azure import azure_request_details
+from app.services.azure_session import AzureSessionSecrets
+from app.services.sap.odata import default_gateway_url
 
 logger = get_logger("migration.orchestrator")
 
 _APPROVAL_TTL_MINUTES = 60
 _RECURSION_LIMIT = 40
+_AZURE_IDENTITY_FIELDS = ("tenant_id", "client_id", "subscription_id")
 _PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "agent_system_prompt.txt"
 
 
-def public_phase_data(phase_data: dict[str, Any]) -> dict[str, Any]:
+def public_phase_data(session: dict[str, Any], settings: Settings) -> dict[str, Any]:
     """Copy of phase_data that is safe to return to the browser (no credential values)."""
-    safe = dict(phase_data or {})
+    safe = dict(session.get("phase_data") or {})
+    sap_odata = safe.pop("sap_odata_request", None) or {}
+    if sap_odata.get("connection_required"):
+        safe["sap_odata_form"] = {
+            "gateway_url": sap_odata.get("gateway_url") or default_gateway_url(settings.sap_odata_allowed_origins),
+            "service_name": sap_odata.get("service_name", ""),
+            "client_id": sap_odata.get("client_id", ""),
+        }
+    for key in ("source_system", "cloud_provider"):
+        if session.get(key):
+            safe[key] = session[key]
     vault_config = dict(safe.get("vault_config", {}) or {})
-    creds = vault_config.pop("azure_credentials", None)
-    if creds:
-        vault_config["azure_credentials_collected"] = sorted(k for k, v in creds.items() if v and k != "source")
+    fields = saved_azure_fields(vault_config)
+    vault_config.pop("azure_credentials", None)
+    vault_config.pop("azure_client_secret_encrypted", None)
+    vault_config.pop("azure_reconnect_required", None)
+    if vault_config.get("vault_uri") and set(AZURE_CREDENTIAL_FIELDS) - set(fields) == {"client_secret"}:
+        safe["azure_reconnect_required"] = True
+    if fields:
+        vault_config["azure_credentials_collected"] = fields
+    if len(fields) != len(AZURE_CREDENTIAL_FIELDS):
+        vault_config.pop("azure_authenticated", None)
     safe["vault_config"] = vault_config
     return safe
 
@@ -84,8 +113,9 @@ class MigrationOrchestratorService:
         # Source credentials typed before the vault exists; held in memory only, never persisted.
         self._pending_secrets: dict[str, dict[str, str]] = {}
         self._pending_lock = threading.Lock()
-        # Azure client secrets already copied to the vault; kept in memory only (needed to reach the vault).
-        self._azure_secret_cache: dict[str, str] = {}
+        # Serialize a session's turns with its deletion without retaining locks per chat.
+        self._session_locks = tuple(threading.Lock() for _ in range(64))
+        self._azure_session_secrets = AzureSessionSecrets(settings)
 
         self._prompt_template = _PROMPT_PATH.read_text(encoding="utf-8")
 
@@ -98,6 +128,7 @@ class MigrationOrchestratorService:
             self._build_system_prompt,
             self._checkpointer,
             parallel_tool_calls=False if settings.llm_provider in ("openai", "azure_openai") else None,
+            route_message=lambda sid, message, submitted: route_azure_setup_message(self.snapshot(sid), message, submitted),
         )
 
         # Azure MCP tools — optional primary path; Azure SDK is always the fallback
@@ -123,6 +154,16 @@ class MigrationOrchestratorService:
             migration_phase=MigrationPhase.INIT,
         )
 
+    def delete_session(self, session_id: str) -> bool:
+        with self._session_locks[hash(session_id) % len(self._session_locks)]:
+            if self._session_repo.get_session(session_id) is None:
+                return False
+            self._checkpointer.delete_thread(session_id)
+            removed = self._session_repo.delete_session(session_id)
+            with self._pending_lock:
+                self._pending_secrets.pop(session_id, None)
+            return removed
+
     # ------------------------------------------------------------------
     # Main chat handler
     # ------------------------------------------------------------------
@@ -133,6 +174,16 @@ class MigrationOrchestratorService:
         message: str,
         approval_id: str | None = None,
         approve: bool | None = None,
+        *,
+        sap_odata: SapODataInput | None = None,
+        azure_client_secret: SecretStr | None = None,
+    ) -> ChatResponse:
+        with self._session_locks[hash(session_id) % len(self._session_locks)]:
+            return self._handle_message(session_id, message, approval_id, approve, sap_odata, azure_client_secret)
+
+    def _handle_message(
+        self, session_id: str, message: str, approval_id: str | None, approve: bool | None,
+        sap_odata: SapODataInput | None, azure_client_secret: SecretStr | None,
     ) -> ChatResponse:
         session = self._session_repo.get_session(session_id)
         if session is None:
@@ -143,23 +194,52 @@ class MigrationOrchestratorService:
                 migration_phase=MigrationPhase.INIT,
             )
 
-        config = {"configurable": {"thread_id": session_id}, "recursion_limit": _RECURSION_LIMIT}
+        config = {
+            "configurable": {"thread_id": session_id, "user_message": "", "azure_credentials_submitted": False},
+            "recursion_limit": _RECURSION_LIMIT,
+        }
         phase = session.get("migration_phase", MigrationPhase.INIT)
 
         with log_step(logger, "chat_turn", phase=phase, session_id=session_id):
             pending = self._pending_interrupt(config)
 
-            if approval_id is not None and approve is not None:
+            if azure_client_secret is not None:
+                if pending is not None:
+                    return self._build_response(session_id, "Resolve the pending approval before reconnecting Azure.", pending)
+                if not all(self._session_azure_creds(session_id).get(key) for key in _AZURE_IDENTITY_FIELDS):
+                    return self._build_response(session_id, azure_credentials_prompt(list(AZURE_CREDENTIAL_FIELDS)), None)
+                logged_user_text = "[Azure reconnection submitted]"
+                error = self._save_azure_credentials(session_id, {"client_secret": azure_client_secret.get_secret_value()})
+                if error:
+                    return self._build_response(session_id, f"ERROR: {error}", None)
+                config["configurable"]["azure_credentials_submitted"] = True
+                graph_input: Any = {"messages": [HumanMessage(content=logged_user_text)]}
+            elif sap_odata is None and approval_id is not None and approve is not None:
                 if pending is None:
-                    self._session_repo.resolve_approval(approval_id, "expired")
                     return self._build_response(
                         session_id, "That action is no longer pending. What would you like to do next?", None
                     )
+                if approval_id != pending.id:
+                    return self._build_response(session_id, "That approval has changed. Review the current card.", pending)
                 logged_user_text = "Approved" if approve else "Rejected"
-                graph_input: Any = Command(resume={"approved": approve})
+                graph_input = Command(resume={"approved": approve})
                 self._resolve_open_approvals(session_id, "approved" if approve else "rejected")
             else:
-                logged_user_text = self._capture_secrets(session_id, message)
+                sap_turn = handle_sap_metadata_message(
+                    self, session, message, approval_pending=pending is not None, connection=sap_odata,
+                )
+                if sap_turn is not None:
+                    public_text, reply = sap_turn
+                    self._session_repo.append_message(session_id, "user", public_text)
+                    self._session_repo.append_message(session_id, "assistant", reply.removeprefix("ERROR: "))
+                    return self._build_response(session_id, reply, pending)
+                logged_user_text, submitted, error = self._capture_secrets(session_id, message)
+                if error:
+                    self._session_repo.append_message(session_id, "user", logged_user_text)
+                    self._session_repo.append_message(session_id, "assistant", error)
+                    return self._build_response(session_id, f"ERROR: {error}", pending)
+                config["configurable"]["user_message"] = logged_user_text
+                config["configurable"]["azure_credentials_submitted"] = submitted
                 if pending is not None:
                     graph_input = Command(resume={"reply": logged_user_text})
                     self._resolve_open_approvals(session_id, "answered")
@@ -181,7 +261,7 @@ class MigrationOrchestratorService:
             new_pending = self._pending_interrupt(config)
             reply = self._final_text(result, new_pending)
             self._session_repo.append_message(session_id, "user", logged_user_text)
-            self._session_repo.append_message(session_id, "assistant", reply)
+            self._session_repo.append_message(session_id, "assistant", reply.removeprefix("ERROR: "))
             return self._build_response(session_id, reply, new_pending)
 
     # ------------------------------------------------------------------
@@ -264,42 +344,77 @@ class MigrationOrchestratorService:
         refreshed = self._session_repo.get_session(session_id) or {}
         return ChatResponse(
             session_id=session_id,
-            message=message,
-            status=ChatStatus.approval_required if pending is not None else ChatStatus.ok,
+            message=message.removeprefix("ERROR: "),
+            status=ChatStatus.approval_required if pending is not None else (
+                ChatStatus.error if message.startswith("ERROR: ") else ChatStatus.ok
+            ),
             migration_phase=phase,
-            completed_phases=refreshed.get("completed_phases", []),
+            completed_phases=completed_phases_for(refreshed),
             pending_approvals=approvals,
             suggestions=suggestions_for(
                 snap, [s.display_name for s in self._source_registry.list_sources()], pending is not None
             ),
-            phase_data=public_phase_data(refreshed.get("phase_data", {})),
+            phase_data=public_phase_data(refreshed, self._settings),
         )
 
     # ------------------------------------------------------------------
     # Credential capture
     # ------------------------------------------------------------------
 
-    def _capture_secrets(self, session_id: str, message: str) -> str:
+    def _save_azure_credentials(self, session_id: str, supplied: dict[str, str]) -> str | None:
+        session = self._session_repo.get_session(session_id) or {"phase_data": {}}
+        vault_config = dict(session["phase_data"].get("vault_config") or {})
+        creds = dict(vault_config.get("azure_credentials") or {})
+        supplied = dict(supplied)
+        for key in _AZURE_IDENTITY_FIELDS:
+            if key in supplied:
+                try:
+                    supplied[key] = str(uuid.UUID(supplied[key]))
+                except ValueError:
+                    return f"Enter a valid Azure GUID for `{key}`."
+
+        snap = self.snapshot(session_id)
+        if snap.vault_ready or snap.storage_ready:
+            if not all(creds.get(key) for key in _AZURE_IDENTITY_FIELDS):
+                return "This chat has Azure resources configured without a saved deployment identity. Start a new chat with your Azure credentials and select those existing resources."
+            if any(key in supplied and supplied[key] != creds[key].lower() for key in _AZURE_IDENTITY_FIELDS):
+                return "This chat already has Azure resources configured. Start a new chat to use a different Azure deployment identity."
+
+        identity_changed = any(creds.get(key) and key in supplied and supplied[key] != creds[key].lower()
+                               for key in _AZURE_IDENTITY_FIELDS)
+        secret = supplied.pop("client_secret", None)
+        if identity_changed or secret is not None:
+            creds.pop("client_secret", None)
+            for key in ("azure_client_secret_encrypted", "azure_credentials_in_vault", "azure_reconnect_required"):
+                vault_config.pop(key, None)
+        if secret is not None:
+            if not secret.strip() or secret.strip().casefold() in {"<value>", "<secret value>", "[redacted]", "[hidden]"}:
+                return "Enter the Azure client secret value from the app registration."
+            try:
+                vault_config["azure_client_secret_encrypted"] = self._azure_session_secrets.seal(session_id, secret)
+            except (OSError, ValueError):
+                return "The backend could not encrypt the Azure client secret. Check `AZURE_TARGET_CREDENTIAL_KEY` or the session data directory."
+
+        creds.update(supplied)
+        vault_config["azure_credentials"] = creds
+        vault_config["azure_authenticated"] = False
+        self._session_repo.patch_phase_data(session_id, {"vault_config": vault_config})
+        return None
+
+    def _capture_secrets(self, session_id: str, message: str) -> tuple[str, bool, str | None]:
         """Pull credentials out of the message before the LLM sees it; return the safe text."""
         snap = self.snapshot(session_id)
         plugin = self._source_registry.get_plugin(snap.source_system or "sap_s4")
         fields = plugin.required_cred_fields if plugin else []
         captured = capture_credentials(message, [f.key for f in fields], {f.key for f in fields if f.secret})
         if not captured.captured_anything:
-            return message
+            return message, False, None
 
         notes: list[str] = []
         if captured.azure:
-            session = self._session_repo.get_session(session_id) or {"phase_data": {}}
-            vault_config = dict(session["phase_data"].get("vault_config", {}) or {})
-            creds = dict(vault_config.get("azure_credentials", {}) or {})
-            creds.update(captured.azure)
-            vault_config["azure_credentials"] = creds
-            vault_config["azure_authenticated"] = False
-            self._session_repo.patch_phase_data(session_id, {"vault_config": vault_config})
+            if error := self._save_azure_credentials(session_id, captured.azure):
+                return captured.text, False, error
             notes.append("Azure credentials received: " + ", ".join(sorted(captured.azure)))
-            if snap.vault_ready and self.secure_azure_credentials(session_id):
-                notes.append("Azure service principal saved to Key Vault")
 
         secrets = {f"source-{k}": v for k, v in captured.source.items()}
         if captured.databricks_pat:
@@ -319,7 +434,9 @@ class MigrationOrchestratorService:
         logger.info("Captured credentials (%s)", "; ".join(notes), extra={"phase": "-", "session_id": session_id})
         return (
             f"{captured.text}\n\n[System note: credential values were captured by the system and are hidden "
-            f"from you. {'; '.join(notes)}. Do not ask the user to repeat them.]"
+            f"from you. {'; '.join(notes)}. Do not ask the user to repeat them.]",
+            bool(captured.azure),
+            None,
         )
 
     def _store_secrets(self, session_id: str, secrets: dict[str, str]) -> tuple[list[str], list[str]]:
@@ -361,164 +478,168 @@ class MigrationOrchestratorService:
     # Real tool implementations (MCP primary → Azure SDK fallback)
     # ------------------------------------------------------------------
 
-    def _provision_storage_real(self, tool_args: dict, session_id: str, phase: str) -> str:
-        """Create storage account + containers via MCP (primary) or Azure SDK (fallback)."""
-        import re as _re
+    def _save_storage(self, session_id: str, account: str, group: str, region: str, containers: list[str]) -> None:
+        self._session_repo.patch_phase_data(session_id, {"storage_config": {
+            "provisioned": True,
+            "storage_account": account,
+            "containers": containers,
+            "resource_group": group,
+            "region": region,
+        }})
 
-        session = self._session_repo.get_session(session_id) or {}
-        cloud_provider = session.get("cloud_provider", "azure")
-        phase_data = session.get("phase_data", {})
-        vault_config = phase_data.get("vault_config", {})
+    def _use_existing_storage_real(
+        self, session_id: str, account_name: str, approved_containers: list[str] | None = None,
+    ) -> list[str]:
+        """Attach an existing account once every required container is present."""
+        from azure.core.exceptions import AzureError, HttpResponseError, ResourceNotFoundError
+        from azure.mgmt.storage import StorageManagementClient
+        from azure.mgmt.storage.models import BlobContainer
 
-        raw_name = tool_args.get("storage_account", f"migstore{session_id[:6]}")
-        account_name = _re.sub(r"[^a-z0-9]", "", raw_name.lower())[:24]
-        if len(account_name) < 3:
-            account_name = "mig" + _re.sub(r"[^a-z0-9]", "", session_id)[:8]
-
-        resource_group = tool_args.get(
-            "resource_group", vault_config.get("resource_group", "migration-rg")
-        )
-        region = tool_args.get(
-            "region",
-            session.get("cloud_region") or phase_data.get("cloud_region") or "eastus",
-        )
-        containers: list[str] = tool_args.get(
-            "containers", ["landing", "metadata", "bronze", "silver"]
-        )
-
-        if cloud_provider != "azure":
-            return (
-                f"\u26a0\ufe0f Storage provisioning for **{cloud_provider.upper()}** is not yet "
-                "implemented. Please create the storage bucket manually."
-            )
-
-        account_key: str | None = None
-
-        # ── Azure SDK (real provisioning) ──────────────────────────────────
-        if True:
-            from azure.mgmt.resource import ResourceManagementClient
-            from azure.mgmt.storage import StorageManagementClient
-            from azure.mgmt.storage.models import (
-                Kind,
-                Sku,
-                SkuName,
-                StorageAccountCreateParameters,
-            )
-
-            credential = self._get_azure_credential(session_id)
-            sub_id = self._get_azure_subscription_id(session_id)
-
-            rg_client = ResourceManagementClient(credential, sub_id)
-            rg_client.resource_groups.create_or_update(resource_group, {"location": region})
-            logger.info("[TOOL][SDK] resource group '%s' ready", resource_group,
-                        extra={"phase": phase, "session_id": session_id})
-
-            storage_client = StorageManagementClient(credential, sub_id)
-            avail = storage_client.storage_accounts.check_name_availability(
-                {"name": account_name, "type": "Microsoft.Storage/storageAccounts"}
-            )
-            if not avail.name_available and "already" not in str(avail.reason or "").lower():
-                import hashlib
-                account_name = "mig" + hashlib.md5(session_id.encode()).hexdigest()[:20]
-
-            try:
-                storage_client.storage_accounts.begin_create(
-                    resource_group,
-                    account_name,
-                    StorageAccountCreateParameters(
-                        sku=Sku(name=SkuName.STANDARD_LRS),
-                        kind=Kind.STORAGE_V2,
-                        location=region,
-                    ),
-                ).result()
-                logger.info("[TOOL][SDK] storage account '%s' created", account_name,
-                            extra={"phase": phase, "session_id": session_id})
-            except Exception as exc:
-                if "already exists" not in str(exc).lower():
-                    raise
-
-            # Get account key via REST API (avoids SDK model inconsistencies)
-            account_key: str | None = None
-            try:
-                import requests as _req
-                _token = credential.get_token("https://management.azure.com/.default").token
-                _url = (
-                    f"https://management.azure.com/subscriptions/{sub_id}/resourceGroups/{resource_group}"
-                    f"/providers/Microsoft.Storage/storageAccounts/{account_name}"
-                    f"/listKeys?api-version=2023-01-01"
-                )
-                _resp = _req.post(_url, headers={"Authorization": f"Bearer {_token}"}, timeout=30)
-                _resp.raise_for_status()
-                _keys = _resp.json().get("keys", [])
-                account_key = _keys[0]["value"] if _keys else None
-                logger.info("[TOOL][SDK] retrieved account key for '%s'", account_name,
-                            extra={"phase": phase, "session_id": session_id})
-            except Exception as exc:
-                logger.warning("[TOOL][SDK] key retrieval failed: %s", exc,
-                               extra={"phase": phase, "session_id": session_id})
-
-        # ── Create containers via ARM REST API (avoids SSL issues with blob endpoint) ──
-        import requests as _req2
+        snap = self.snapshot(session_id)
+        group = snap.resource_group
+        credential = self._get_azure_credential(session_id)
+        subscription_id = self._get_azure_subscription_id(session_id)
+        step = f"verify existing storage account `{account_name}`"
         try:
-            _token2 = credential.get_token("https://management.azure.com/.default").token
-            _headers = {"Authorization": f"Bearer {_token2}", "Content-Type": "application/json"}
-            for cname in containers:
-                _c_url = (
-                    f"https://management.azure.com/subscriptions/{sub_id}/resourceGroups/{resource_group}"
-                    f"/providers/Microsoft.Storage/storageAccounts/{account_name}"
-                    f"/blobServices/default/containers/{cname}?api-version=2023-01-01"
-                )
-                _c_resp = _req2.put(_c_url, headers=_headers, json={}, timeout=30)
-                if _c_resp.status_code in (200, 201):
-                    logger.info("[TOOL][SDK] container '%s' created", cname,
-                                extra={"phase": phase, "session_id": session_id})
-                elif _c_resp.status_code == 409:
-                    logger.info("[TOOL][SDK] container '%s' already exists", cname,
-                                extra={"phase": phase, "session_id": session_id})
-                else:
-                    logger.warning("[TOOL][SDK] container '%s' error %s", cname, _c_resp.status_code,
-                                   extra={"phase": phase, "session_id": session_id})
-        except Exception as exc:
-            logger.warning("[TOOL][SDK] container creation failed: %s", exc,
-                           extra={"phase": phase, "session_id": session_id})
+            with StorageManagementClient(credential, subscription_id) as client:
+                try:
+                    account = client.storage_accounts.get_properties(group, account_name)
+                except ResourceNotFoundError as exc:
+                    raise ValueError(
+                        f"Azure did not find `{account_name}` in resource group `{group}` in the selected subscription. Check the name and try again."
+                    ) from exc
+                if account.location != snap.cloud_region:
+                    actual = AZURE_REGIONS.get(account.location, account.location)
+                    selected = AZURE_REGIONS.get(snap.cloud_region, snap.cloud_region)
+                    raise ValueError(f"Storage account `{account_name}` is in {actual}. Choose an account in the migration region, {selected}.")
+                if account.kind == "FileStorage":
+                    raise ValueError(f"Storage account `{account_name}` supports Azure Files. Choose an account that supports Blob containers.")
 
-        # ── Store account info in Key Vault ─────────────────────────────────
-        vault_name = vault_config.get("vault_name")
-        if vault_name:
-            try:
-                backend = self._build_secrets_backend(cloud_provider, session_id)
-                backend.store_secret(vault_name, "storage-account-name", account_name)
-                if account_key:
-                    conn_str_vault = (
-                        f"DefaultEndpointsProtocol=https;AccountName={account_name};"
-                        f"AccountKey={account_key};EndpointSuffix=core.windows.net"
+                missing = []
+                for name in STORAGE_CONTAINERS:
+                    step = f"verify container `{name}` in `{account_name}`"
+                    try:
+                        client.blob_containers.get(group, account_name, name)
+                    except ResourceNotFoundError:
+                        missing.append(name)
+
+                if approved_containers is not None and set(missing).issubset(approved_containers):
+                    for name in missing:
+                        step = f"create container `{name}` in `{account_name}`"
+                        client.blob_containers.create(group, account_name, name, BlobContainer())
+                    missing = []
+        except HttpResponseError as exc:
+            raise RuntimeError(f"Azure could not {step} ({azure_request_details(exc)}).") from exc
+        except AzureError as exc:
+            raise RuntimeError(f"The Azure request to {step} failed. Check Azure connectivity and retry.") from exc
+
+        if missing:
+            self._session_repo.patch_phase_data(session_id, {"storage_config": {"reuse": {
+                "account_name": account_name, "missing_containers": missing,
+            }}})
+        else:
+            self._save_storage(session_id, account_name, group, account.location, list(STORAGE_CONTAINERS))
+        return missing
+
+    def _provision_storage_real(self, tool_args: dict, session_id: str, phase: str) -> str:
+        """Create the approved Azure storage account and ensure its containers exist."""
+        from azure.core.exceptions import AzureError, HttpResponseError, ResourceNotFoundError
+        from azure.mgmt.storage import StorageManagementClient
+        from azure.mgmt.storage.models import BlobContainer, Kind, Sku, SkuName, StorageAccountCreateParameters
+
+        snap = self.snapshot(session_id)
+        if snap.cloud_provider != "azure":
+            raise ValueError("Automated storage provisioning is available for Azure.")
+        account_name = tool_args.get("storage_account", f"migstore{session_id[:6]}")
+        resource_group = tool_args.get("resource_group") or snap.resource_group
+        region = tool_args.get("region") or snap.cloud_region
+        containers = tool_args.get("containers", list(STORAGE_CONTAINERS))
+        owner_tag = "migration-session"
+        credential = self._get_azure_credential(session_id)
+        subscription_id = self._get_azure_subscription_id(session_id)
+
+        step = f"verify storage account `{account_name}`"
+        try:
+            with StorageManagementClient(credential, subscription_id) as client:
+                try:
+                    account = client.storage_accounts.get_properties(resource_group, account_name)
+                except ResourceNotFoundError:
+                    account = None
+                if account is None:
+                    step = f"create storage account `{account_name}`"
+                    client.storage_accounts.begin_create(
+                        resource_group,
+                        account_name,
+                        StorageAccountCreateParameters(
+                            sku=Sku(name=SkuName.STANDARD_LRS),
+                            kind=Kind.STORAGE_V2,
+                            location=region,
+                            tags={owner_tag: session_id},
+                        ),
+                    ).result()
+                elif (account.tags or {}).get(owner_tag) != session_id or account.location != region:
+                    raise ValueError(
+                        f"Storage account `{account_name}` already exists outside this migration's approved plan. "
+                        "Ask to create storage with a different account name."
                     )
-                    backend.store_secret(vault_name, "storage-connection-string", conn_str_vault)
-                logger.info("[TOOL] storage info stored in vault '%s'", vault_name,
-                            extra={"phase": phase, "session_id": session_id})
+
+                for name in containers:
+                    step = f"verify container `{name}` in `{account_name}`"
+                    if account is not None:
+                        try:
+                            client.blob_containers.get(resource_group, account_name, name)
+                        except ResourceNotFoundError:
+                            pass
+                        else:
+                            continue
+                    step = f"create container `{name}` in `{account_name}`"
+                    client.blob_containers.create(resource_group, account_name, name, BlobContainer())
+        except HttpResponseError as exc:
+            message = f"Azure could not {step} ({azure_request_details(exc)})."
+            code = getattr(exc.error, "code", "")
+            if code == "ResourceGroupNotFound":
+                message += f" Check that resource group `{resource_group}` exists in the selected subscription."
+            elif code in {"StorageAccountAlreadyTaken", "StorageAccountAlreadyExists"}:
+                message += " Ask to create storage with a different account name."
+            elif exc.status_code == 403:
+                message += f" Check the Azure service principal's access to resource group `{resource_group}` and retry."
+            raise RuntimeError(message) from exc
+        except AzureError as exc:
+            raise RuntimeError(f"The Azure request to {step} failed. Check Azure connectivity and retry.") from exc
+
+        vault_note = ""
+        if snap.vault_name:
+            saved = []
+            try:
+                backend = self._build_secrets_backend("azure", session_id)
+                backend.store_secret(snap.vault_name, "storage-account-name", account_name)
+                saved.append("`storage-account-name`")
+                with StorageManagementClient(credential, subscription_id) as client:
+                    keys = client.storage_accounts.list_keys(resource_group, account_name).keys or []
+                account_key = next((key.value for key in keys if key.value), None)
+                if account_key:
+                    backend.store_secret(
+                        snap.vault_name, "storage-connection-string",
+                        f"DefaultEndpointsProtocol=https;AccountName={account_name};"
+                        f"AccountKey={account_key};EndpointSuffix=core.windows.net",
+                    )
+                    saved.append("`storage-connection-string`")
+                else:
+                    vault_note = "\n\nAzure returned no storage account key to save a connection string."
             except Exception as exc:
-                logger.warning("[TOOL] vault store for storage info failed: %s", exc,
+                detail = azure_request_details(exc) if isinstance(exc, HttpResponseError) else type(exc).__name__
+                logger.warning("Could not save all storage details to Key Vault (%s)", detail,
                                extra={"phase": phase, "session_id": session_id})
+                vault_note = f"\n\nCould not save all storage details to Key Vault `{snap.vault_name}` ({detail})."
+            if saved:
+                vault_note += f"\n\nSaved {', '.join(saved)} to Key Vault `{snap.vault_name}`."
 
-        # ── Persist to session ─────────────────────────────────────────────
-        self._session_repo.update_phase(
-            session_id, phase,
-            phase_data_patch={
-                "storage_config": {
-                    "provisioned": True,
-                    "storage_account": account_name,
-                    "containers": containers,
-                    "resource_group": resource_group,
-                    "region": region,
-                }
-            },
-        )
-
+        self._save_storage(session_id, account_name, resource_group, region, containers)
+        container_names = ", ".join(f"`{name}`" for name in containers)
         return (
-            f"\u2705 **Storage account `{account_name}` created** in resource group `{resource_group}` (region: `{region}`)\n\n"
-            f"**Containers created:** {', '.join(f'`{c}`' for c in containers)}\n\n"
-            + (f"**Account name stored in Key Vault `{vault_name}`.** " if vault_name else "")
-            + "Proceed to extract SAP metadata."
+            f"**Storage is ready.** Azure confirmed account `{account_name}` in "
+            f"`{resource_group}` ({AZURE_REGIONS.get(region, region)}) with containers {container_names}."
+            + vault_note
         )
 
     def _extract_metadata_real(self, tool_args: dict, session_id: str, phase: str) -> str:
@@ -976,71 +1097,75 @@ class MigrationOrchestratorService:
     # ------------------------------------------------------------------
 
     def _session_azure_creds(self, session_id: str) -> dict:
-        """Chat-supplied Azure credentials, with the client secret restored from memory once it has been moved to the vault."""
+        """Resolve the Azure credentials supplied for this chat."""
         session = self._session_repo.get_session(session_id) or {}
-        creds = dict(session.get("phase_data", {}).get("vault_config", {}).get("azure_credentials", {}) or {})
-        if creds and not creds.get("client_secret"):
-            cached = self._azure_secret_cache.get(session_id)
-            if cached:
-                creds["client_secret"] = cached
+        vault_config = session.get("phase_data", {}).get("vault_config") or {}
+        creds = dict(vault_config.get("azure_credentials") or {})
+        if not creds.get("client_secret") and (encrypted := vault_config.get("azure_client_secret_encrypted")):
+            if secret := self._azure_session_secrets.open(session_id, encrypted):
+                creds["client_secret"] = secret
         return creds
 
-    def _resolve_missing_secret(self, creds: dict) -> str:
-        """Never mix chat-supplied IDs with a different service principal's secret from .env."""
-        if (
-            self._settings.azure_client_secret
-            and self._settings.azure_client_id == creds.get("client_id")
-        ):
-            return self._settings.azure_client_secret
-        raise ValueError(
-            "The Azure client secret is no longer held by the server (it was moved to Key Vault and the server "
-            "restarted). Ask the user to re-send `client_secret: <value>`."
-        )
+    def _require_session_azure_credentials(self, session_id: str, *, verified: bool = True) -> dict:
+        creds = self._session_azure_creds(session_id)
+        missing = [key for key in AZURE_CREDENTIAL_FIELDS if not creds.get(key)]
+        if missing:
+            if missing == ["client_secret"] and self.snapshot(session_id).vault_ready:
+                session = self._session_repo.get_session(session_id) or {"phase_data": {}}
+                config = dict(session["phase_data"].get("vault_config") or {})
+                config["azure_reconnect_required"] = True
+                self._session_repo.patch_phase_data(session_id, {"vault_config": config})
+                raise ValueError("Reconnect Azure with the client secret for this migration to continue.")
+            raise ValueError(azure_credentials_prompt(missing))
+        if verified and not self.snapshot(session_id).azure_authenticated:
+            raise ValueError("Choose **Verify Azure credentials** to connect this chat before using Azure resources.")
+        return creds
+
+    def invalidate_azure_credentials(self, session_id: str, *, discard_secret: bool = False) -> None:
+        session = self._session_repo.get_session(session_id) or {"phase_data": {}}
+        config = dict(session["phase_data"].get("vault_config") or {})
+        config["azure_authenticated"] = False
+        if discard_secret:
+            creds = dict(config.get("azure_credentials") or {})
+            creds.pop("client_secret", None)
+            config["azure_credentials"] = creds
+            config.pop("azure_credentials_in_vault", None)
+            config.pop("azure_client_secret_encrypted", None)
+        self._session_repo.patch_phase_data(session_id, {"vault_config": config})
 
     def secure_azure_credentials(self, session_id: str) -> bool:
-        """Copy the chat-supplied Azure service principal into the vault and drop the secret from the session store.
-
-        The secret stays in server memory only, since the service principal is needed to read the vault.
-        """
+        """Store the deployment credentials in Key Vault and migrate any legacy plaintext session secret."""
         creds = self._session_azure_creds(session_id)
-        required = ("tenant_id", "client_id", "client_secret", "subscription_id")
-        if not all(creds.get(k) for k in required) or not self.snapshot(session_id).vault_ready:
+        snap = self.snapshot(session_id)
+        if not snap.azure_authenticated or not snap.vault_ready or not all(creds.get(k) for k in AZURE_CREDENTIAL_FIELDS):
             return False
-        stored, failed = self._store_secrets(
-            session_id, {f"azure-{k.replace('_', '-')}": creds[k] for k in required}
+        session = self._session_repo.get_session(session_id) or {"phase_data": {}}
+        vault_config = session["phase_data"].get("vault_config") or {}
+        try:
+            encrypted = vault_config.get("azure_client_secret_encrypted") or self._azure_session_secrets.seal(session_id, creds["client_secret"])
+        except (OSError, ValueError):
+            logger.warning("Unable to encrypt the Azure session credential", extra={"phase": "-", "session_id": session_id})
+            return False
+        _, failed = self._store_secrets(
+            session_id, {f"azure-{k.replace('_', '-')}": creds[k] for k in AZURE_CREDENTIAL_FIELDS}
         )
-        if failed:
-            logger.warning(
-                "Azure credentials kept in session; could not store in vault: %s", ", ".join(failed),
-                extra={"phase": "-", "session_id": session_id},
-            )
-            return False
-        self._azure_secret_cache[session_id] = creds["client_secret"]
         session = self._session_repo.get_session(session_id) or {"phase_data": {}}
         vault_config = dict(session["phase_data"].get("vault_config", {}) or {})
         persisted = {k: v for k, v in (vault_config.get("azure_credentials", {}) or {}).items() if k != "client_secret"}
         vault_config["azure_credentials"] = persisted
-        vault_config["azure_credentials_in_vault"] = True
+        vault_config["azure_client_secret_encrypted"] = encrypted
+        vault_config.pop("azure_reconnect_required", None)
+        vault_config["azure_credentials_in_vault"] = not failed
         self._session_repo.patch_phase_data(session_id, {"vault_config": vault_config})
-        return True
+        return not failed
 
-    def _get_azure_credential(self, session_id: str | None = None):
-        """Build Azure credential.
-        Priority: session phase_data[azure_credentials] → settings → DefaultAzureCredential.
-        """
+    def _get_azure_credential(self, session_id: str | None = None, *, verified: bool = True):
+        """Build an Azure credential scoped to the chat when a session is provided."""
         from azure.identity import ClientSecretCredential, DefaultAzureCredential
 
-        # 1. Session-stored credentials (collected from user via chat)
-        if session_id:
-            creds = self._session_azure_creds(session_id)
-            if creds.get("client_id") and not creds.get("client_secret"):
-                creds = {**creds, "client_secret": self._resolve_missing_secret(creds)}
-            if all(creds.get(k) for k in ("tenant_id", "client_id", "client_secret")):
-                return ClientSecretCredential(
-                    tenant_id=creds["tenant_id"],
-                    client_id=creds["client_id"],
-                    client_secret=creds["client_secret"],
-                )
+        if session_id is not None:
+            creds = self._require_session_azure_credentials(session_id, verified=verified)
+            return ClientSecretCredential(creds["tenant_id"], creds["client_id"], creds["client_secret"])
 
         # 2. Settings (.env)
         if (
@@ -1059,13 +1184,8 @@ class MigrationOrchestratorService:
 
     def _get_azure_subscription_id(self, session_id: str | None = None) -> str:
         """Get subscription ID from session phase_data or settings."""
-        if session_id:
-            session = self._session_repo.get_session(session_id) or {}
-            sub = session.get("phase_data", {}).get("vault_config", {}).get(
-                "azure_credentials", {}
-            ).get("subscription_id")
-            if sub:
-                return sub
+        if session_id is not None:
+            return self._require_session_azure_credentials(session_id, verified=False)["subscription_id"]
         return self._settings.azure_subscription_id or ""
 
     def _init_mcp(self) -> None:
@@ -1109,14 +1229,14 @@ class MigrationOrchestratorService:
             )
 
     def _build_secrets_backend(self, cloud_provider: str, session_id: str | None = None):
-        """Build a SecretsBackend using session credentials first, then settings."""
-        azure_creds = self._session_azure_creds(session_id) if session_id else {}
-        if azure_creds.get("client_id") and not azure_creds.get("client_secret"):
-            azure_creds = {**azure_creds, "client_secret": self._resolve_missing_secret(azure_creds)}
+        """Build a secrets backend without mixing chat and server Azure credentials."""
+        if cloud_provider == "azure" and session_id is not None:
+            creds = self._require_session_azure_credentials(session_id)
+            return build_secrets_backend(cloud_provider, **{key: creds[key] for key in AZURE_CREDENTIAL_FIELDS})
         return build_secrets_backend(
             cloud_provider,
-            subscription_id=azure_creds.get("subscription_id") or self._settings.azure_subscription_id,
-            tenant_id=azure_creds.get("tenant_id") or self._settings.azure_tenant_id,
-            client_id=azure_creds.get("client_id") or self._settings.azure_client_id,
-            client_secret=azure_creds.get("client_secret") or self._settings.azure_client_secret,
+            subscription_id=self._settings.azure_subscription_id,
+            tenant_id=self._settings.azure_tenant_id,
+            client_id=self._settings.azure_client_id,
+            client_secret=self._settings.azure_client_secret,
         )

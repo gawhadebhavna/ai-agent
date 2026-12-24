@@ -6,3 +6,4 @@ var/
 *.pyc
 venv/
 .env
+*.azure-key
